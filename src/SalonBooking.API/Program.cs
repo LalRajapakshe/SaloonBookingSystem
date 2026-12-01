@@ -10,6 +10,7 @@ using SalonBooking.Application.Common.Settings;
 using SalonBooking.Application.Interfaces;
 using SalonBooking.Infrastructure.Authentication;
 using SalonBooking.API.Controllers;
+using SalonBooking.Infrastructure.Messaging;
 using SalonBooking.Infrastructure.Services;
 
 using FluentValidation;
@@ -52,11 +53,22 @@ var key =
     Encoding.UTF8.GetBytes(secretKey);
 
 builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("JwtSettings"));
+builder.Services.Configure<CustomerOnboardingOptions>(
+    builder.Configuration.GetSection(CustomerOnboardingOptions.SectionName));
 
 builder.Services.AddScoped<IJwtTokenService,    JwtTokenService>();    
 
 builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddScoped<IAuthenticationService, AuthenticationService>();    
+builder.Services.AddHttpClient<ICustomerOnboardingSender, WhatsAppCloudOnboardingSender>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(20);
+})
+.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AllowAutoRedirect = false
+});
+builder.Services.AddScoped<CustomerOnboardingCoordinator>();
 builder.Services.AddScoped<ICustomerService, CustomerService>();
 builder.Services.AddScoped<IDocumentNumberService, DocumentNumberService>();
 builder.Services.Configure<SalonBooking.Infrastructure.Storage.CustomerPhotoOptions>(

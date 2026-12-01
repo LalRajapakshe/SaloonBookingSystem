@@ -1,6 +1,11 @@
+using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using SalonBooking.Application.Common.Settings;
 using SalonBooking.Application.Documents;
 using SalonBooking.Application.Features.Branch.DTOs;
 using SalonBooking.Application.Features.Customer.DTOs;
@@ -32,6 +37,12 @@ public sealed class DocumentNumberTests : IAsyncLifetime, IDisposable
         services.AddScoped<IServiceCategoryService, ServiceCategoryService>();
         services.AddScoped<IServiceService, ServiceService>();
         services.AddScoped<IEmployeeService, SalonBooking.Infrastructure.Services.EmployeeService>();
+        services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
+        services.AddSingleton<IOptions<CustomerOnboardingOptions>>(
+            Options.Create(new CustomerOnboardingOptions()));
+        services.AddSingleton<ICustomerOnboardingSender, DisabledOnboardingSender>();
+        services.AddSingleton<ILogger<CustomerOnboardingCoordinator>>(NullLogger<CustomerOnboardingCoordinator>.Instance);
+        services.AddScoped<CustomerOnboardingCoordinator>();
         services.AddScoped<ICustomerService, CustomerService>();
         _provider = services.BuildServiceProvider();
 
@@ -191,6 +202,18 @@ public sealed class DocumentNumberTests : IAsyncLifetime, IDisposable
             City = name,
             IsHeadOffice = false
         };
+    }
+
+    private sealed class DisabledOnboardingSender : ICustomerOnboardingSender
+    {
+        public bool IsReady => false;
+
+        public Task<CustomerOnboardingSendResult> SendAsync(
+            CustomerOnboardingDispatch dispatch,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(CustomerOnboardingSendResult.Failed("WhatsApp is not configured."));
+        }
     }
 
     private sealed class TestUser : ICurrentUserService

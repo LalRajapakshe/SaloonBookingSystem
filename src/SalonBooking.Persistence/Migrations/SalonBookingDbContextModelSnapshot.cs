@@ -925,6 +925,96 @@ namespace SalonBooking.Persistence.Migrations
                     b.ToTable("Customers");
                 });
 
+            modelBuilder.Entity("SalonBooking.Domain.Entities.CustomerOnboarding", b =>
+                {
+                    b.Property<long>("CustomerOnboardingId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("CustomerOnboardingId"));
+
+                    b.Property<bool>("AccountActivated")
+                        .HasColumnType("bit");
+
+                    b.Property<string>("ActivationCodeHash")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<DateTime?>("ActivationConsumedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ActivationExpiresAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ActivationFailedAttempts")
+                        .HasColumnType("int");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<long?>("CreatedBy")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<long>("CustomerId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("DeliveryStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("nvarchar(32)");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("bit");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime?>("LastAttemptAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(300)
+                        .HasColumnType("nvarchar(300)");
+
+                    b.Property<long?>("ModifiedBy")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("OptInAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<long>("TenantId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("bigint");
+
+                    b.Property<bool>("WhatsAppOptIn")
+                        .HasColumnType("bit");
+
+                    b.HasKey("CustomerOnboardingId");
+
+                    b.HasIndex("CustomerId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_CustomerOnboardings_CustomerId");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_CustomerOnboardings_UserId")
+                        .HasFilter("[UserId] IS NOT NULL");
+
+                    b.ToTable("CustomerOnboardings", (string)null);
+                });
+
             modelBuilder.Entity("SalonBooking.Domain.Entities.DocSeries", b =>
                 {
                     b.Property<long>("DocId")
@@ -2555,6 +2645,24 @@ namespace SalonBooking.Persistence.Migrations
                     b.Navigation("Branch");
 
                     b.Navigation("Tenant");
+                });
+
+            modelBuilder.Entity("SalonBooking.Domain.Entities.CustomerOnboarding", b =>
+                {
+                    b.HasOne("SalonBooking.Domain.Entities.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.HasOne("SalonBooking.Domain.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.Navigation("Customer");
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("SalonBooking.Domain.Entities.DocSeries", b =>

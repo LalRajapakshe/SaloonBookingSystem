@@ -1,11 +1,13 @@
 using SalonBooking.Application.Features.Customer.DTOs;
 using SalonBooking.Application.Interfaces;
 using SalonBooking.Application.Common;
+using SalonBooking.Application.Common.Settings;
 using SalonBooking.Persistence.Context;
 using SalonBooking.Domain.Entities;
 using SalonBooking.Application.Documents;
 using SalonBooking.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace SalonBooking.Infrastructure.Services;
 
@@ -14,63 +16,96 @@ public class CustomerService : ICustomerService
     private readonly SalonBookingDbContext _context;
      private readonly ICurrentUserService _currentUserService;
     private readonly IDocumentNumberService _numbers;
+    private readonly CustomerOnboardingCoordinator _onboarding;
+    private readonly CustomerOnboardingOptions _onboardingOptions;
 
     public CustomerService(
         SalonBookingDbContext context,
         ICurrentUserService currentUserService,
-        IDocumentNumberService numbers)
+        IDocumentNumberService numbers,
+        CustomerOnboardingCoordinator onboarding,
+        IOptions<CustomerOnboardingOptions> onboardingOptions)
     {
             _context = context;
             _currentUserService = currentUserService;
             _numbers = numbers;
+            _onboarding = onboarding;
+            _onboardingOptions = onboardingOptions.Value;
     }
-    public async Task<CustomerResponse> CreateAsync(CreateCustomerRequest request)
+
+    public async Task<CustomerResponse> CreateAsync(
+        CreateCustomerRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var prepared = await _numbers.ExecuteAsync(
+            () => CreatePreparedAsync(request, cancellationToken),
+            cancellationToken);
+        return await _onboarding.DeliverAsync(prepared, cancellationToken);
+    }
+
+    public Task<CustomerResponse> ResendOnboardingAsync(
+        long customerId,
+        bool whatsAppOptIn,
+        CancellationToken cancellationToken = default)
+    {
+        return _onboarding.ResendAsync(customerId, whatsAppOptIn, cancellationToken);
+    }
+
+    private async Task<PreparedOnboarding> CreatePreparedAsync(
+        CreateCustomerRequest request,
+        CancellationToken cancellationToken)
     {
         var tenantId = _currentUserService.RequireTenantId();
         var branchId = _currentUserService.ResolveBranchId(request.BranchId);
 
         var tenant = await _context.Tenants
             .FirstOrDefaultAsync(t =>
-                t.TenantId == tenantId);
-                // && !t.IsDeleted
+                t.TenantId == tenantId,
+                cancellationToken);
         if (tenant == null)
             throw new KeyNotFoundException();
 
         var branch = await _context.Branches
         .FirstOrDefaultAsync(b =>
         b.BranchId == branchId &&
-        b.TenantId == tenantId);
-        //&& !b.IsDeleted
+        b.TenantId == tenantId,
+        cancellationToken);
         if (branch == null)
-            throw new KeyNotFoundException();      
+            throw new KeyNotFoundException();
 
-        var exists = await _context.Customers.AnyAsync(c =>
-            c.TenantId == tenantId &&
-            c.BranchId == branchId &&
-            c.MobileNo == request.MobileNo );   //&& !c.IsDeleted
-        if (exists){     
-             throw new Exception("Customer(Mobile No) already exists.."); 
-        }
-        return await _numbers.ExecuteAsync(async () =>
+        var mobile = NormalizeOptionalMobile(request.MobileNo);
+        var customer = new Customer
         {
-            var customer = new Customer
-            {
-                TenantId = tenantId,
-                BranchId = branchId,
-                CustomerCode = await _numbers.NextCodeAsync(tenantId, DocSeriesKind.Customer),
-                FirstName = request.FirstName,
-                LastName = request.LastName,
-                MobileNo = request.MobileNo,
-                Email = request.Email,
-                Gender = request.Gender,
-                DateOfBirth = request.DateOfBirth,
-                Remarks = request.Remarks,
-            };
+            TenantId = tenantId,
+            BranchId = branchId,
+            CustomerCode = await _numbers.NextCodeAsync(tenantId, DocSeriesKind.Customer, cancellationToken),
+            FirstName = request.FirstName.Trim(),
+            LastName = request.LastName.Trim(),
+            MobileNo = mobile ?? string.Empty,
+            Email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim(),
+            Gender = request.Gender,
+            DateOfBirth = request.DateOfBirth,
+            Remarks = request.Remarks,
+        };
 
-            _context.Customers.Add(customer);
-            await _context.SaveChangesAsync();
-            return CustomerResponse.From(customer);
-        });
+        _context.Customers.Add(customer);
+        await _context.SaveChangesAsync(cancellationToken);
+        return await _onboarding.PrepareForCreateAsync(customer, request.WhatsAppOptIn, cancellationToken);
+    }
+
+    private string? NormalizeOptionalMobile(string? mobileNo)
+    {
+        if (string.IsNullOrWhiteSpace(mobileNo))
+        {
+            return null;
+        }
+
+        if (!MobileNumber.TryNormalize(mobileNo, _onboardingOptions.CountryCallingCode, out var normalized))
+        {
+            throw new IdentityException("Mobile number must contain exactly 10 digits.");
+        }
+
+        return normalized;
     }
 
   public async Task<PagedResult<CustomerResponse>> GetCustomersAsync(CustomerQueryRequest request)
@@ -187,18 +222,35 @@ public async Task<CustomerResponse> UpdateAsync(
             if (branch == null)
                 throw new KeyNotFoundException();    
 
-        var exists = await _context.Customers.AnyAsync(c =>
-            c.TenantId == _currentUserService.TenantId &&
-            c.MobileNo == request.MobileNo &&
-            c.CustomerId != customerId); // &&
-           // !c.IsDeleted);    
-        if (exists){    
-             throw new Exception("Customer(Mobile No) already exists.."); 
+        var mobile = NormalizeOptionalMobile(request.MobileNo);
+        var linkedUser = await _context.Users.IgnoreQueryFilters().AnyAsync(user =>
+            user.CustomerId == customer.CustomerId &&
+            !user.IsDeleted &&
+            user.TenantId == tenantId);
+        var currentMobile = string.IsNullOrWhiteSpace(customer.MobileNo) ? null : customer.MobileNo;
+        if (linkedUser && !string.Equals(currentMobile, mobile, StringComparison.Ordinal))
+        {
+            throw new IdentityException(
+                "This customer already has a sign-in account. The mobile number was not changed.");
+        }
+
+        if (mobile != null)
+        {
+            var exists = await _context.Customers.IgnoreQueryFilters().AnyAsync(c =>
+                c.TenantId == tenantId &&
+                !c.IsDeleted &&
+                c.MobileNo == mobile &&
+                c.CustomerId != customerId);
+            if (exists)
+            {
+                throw new IdentityException(
+                    "A customer with this mobile number already exists in this salon. The existing record was not changed.");
+            }
         }
 
     customer.FirstName = request.FirstName;
     customer.LastName = request.LastName;
-    customer.MobileNo = request.MobileNo;
+    customer.MobileNo = mobile ?? string.Empty;
     customer.Email = request.Email;
     customer.Gender = request.Gender;
     customer.DateOfBirth = request.DateOfBirth;

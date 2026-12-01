@@ -27,9 +27,13 @@ public sealed class EmployeeCapabilityService : IEmployeeCapabilityService
         CancellationToken cancellationToken = default)
     {
         var tenantId = _currentUser.RequireTenantId();
-        var branchId = _currentUser.ResolveBranchId(request.BranchId);
         var query = _context.EmployeeServices
-            .Where(item => item.TenantId == tenantId && item.BranchId == branchId);
+            .Where(item => item.TenantId == tenantId);
+        if (HasRequestedBranch(request.BranchId))
+        {
+            var branchId = _currentUser.ResolveBranchId(request.BranchId);
+            query = query.Where(item => item.BranchId == branchId);
+        }
 
         if (request.EmployeeId is > 0)
         {
@@ -54,7 +58,7 @@ public sealed class EmployeeCapabilityService : IEmployeeCapabilityService
         CancellationToken cancellationToken = default)
     {
         var tenantId = _currentUser.RequireTenantId();
-        var branchId = _currentUser.ResolveBranchId(request.BranchId);
+        var branchId = await ResolveAssignmentBranchAsync(tenantId, request, cancellationToken);
         await SchedulingGuard.RequireBranchAsync(_context, tenantId, branchId, cancellationToken);
         await SchedulingGuard.RequireEmployeeAsync(
             _context, _currentUser, tenantId, branchId, request.EmployeeId, cancellationToken);
@@ -102,6 +106,38 @@ public sealed class EmployeeCapabilityService : IEmployeeCapabilityService
         var capability = await RequireAsync(employeeServiceId, cancellationToken);
         _context.EmployeeServices.Remove(capability);
         await _context.SaveChangesAsync(cancellationToken);
+    }
+
+    private bool HasRequestedBranch(long requestedBranchId)
+    {
+        return _currentUser.BranchId is > 0 || requestedBranchId > 0;
+    }
+
+    private async Task<long> ResolveAssignmentBranchAsync(
+        long tenantId,
+        AssignEmployeeCapabilityRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (HasRequestedBranch(request.BranchId))
+        {
+            return _currentUser.ResolveBranchId(request.BranchId);
+        }
+
+        var employee = await _context.Employees
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(
+                item => item.EmployeeId == request.EmployeeId &&
+                        item.TenantId == tenantId &&
+                        !item.IsDeleted,
+                cancellationToken);
+
+        if (employee == null || !employee.IsActive)
+        {
+            throw new KeyNotFoundException();
+        }
+
+        _currentUser.EnsureCanAccessBranch(employee.BranchId);
+        return employee.BranchId;
     }
 
     private async Task<EmployeeCapability> RequireAsync(

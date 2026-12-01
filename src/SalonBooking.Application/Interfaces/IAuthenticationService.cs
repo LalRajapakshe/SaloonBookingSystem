@@ -9,4 +9,8 @@ public interface IAuthenticationService
 
     Task<CurrentUserResponse> GetCurrentAsync(
         CancellationToken cancellationToken = default);
+
+    Task ActivateCustomerAsync(
+        ActivateCustomerRequest request,
+        CancellationToken cancellationToken = default);
 }

@@ -70,6 +70,7 @@ public DbSet<RentalAsset> RentalAssets => Set<RentalAsset>();
 public DbSet<RentalReservation> RentalReservations => Set<RentalReservation>();
 public DbSet<ActiveRentalCharge> ActiveRentalCharges => Set<ActiveRentalCharge>();
 public DbSet<ServiceFeedback> ServiceFeedback => Set<ServiceFeedback>();
+public DbSet<CustomerOnboarding> CustomerOnboardings => Set<CustomerOnboarding>();
 
     //public DbSet<Branch> Branches { get; set; }
 protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -109,6 +110,7 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
         modelBuilder.ApplyConfiguration(new RentalReservationConfiguration());
         modelBuilder.ApplyConfiguration(new ActiveRentalChargeConfiguration());
         modelBuilder.ApplyConfiguration(new ServiceFeedbackConfiguration());
+        modelBuilder.ApplyConfiguration(new CustomerOnboardingConfiguration());
 
         var rowVersion = modelBuilder.Entity<AppointmentService>().Property(x => x.RowVersion);
         var billVersion = modelBuilder.Entity<Bill>().Property(x => x.RowVersion);
@@ -283,6 +285,11 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
             !x.IsDeleted &&
             x.TenantId == _tenantId &&
             (!_filterByBranch || x.BranchId == _branchId));
+
+    modelBuilder.Entity<CustomerOnboarding>()
+        .HasQueryFilter(x =>
+            !x.IsDeleted &&
+            x.TenantId == _tenantId);
 }
 
 public override async Task<int> SaveChangesAsync(

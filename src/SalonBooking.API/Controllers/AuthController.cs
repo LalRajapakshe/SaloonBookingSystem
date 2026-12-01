@@ -29,6 +29,14 @@ public class AuthController : ControllerBase
         return Ok(response);
     }
 
+    [AllowAnonymous]
+    [HttpPost("activate")]
+    public async Task<IActionResult> Activate(ActivateCustomerRequest request, CancellationToken cancellationToken)
+    {
+        await _authenticationService.ActivateCustomerAsync(request, cancellationToken);
+        return Ok(new { activated = true });
+    }
+
     [Authorize]
     [HttpGet("me")]
     public async Task<IActionResult> Me(CancellationToken cancellationToken)

@@ -8,7 +8,13 @@ namespace SalonBooking.Application.Interfaces
 public interface ICustomerService
 {
     Task<CustomerResponse> CreateAsync(
-        CreateCustomerRequest request);
+        CreateCustomerRequest request,
+        CancellationToken cancellationToken = default);
+
+    Task<CustomerResponse> ResendOnboardingAsync(
+        long customerId,
+        bool whatsAppOptIn,
+        CancellationToken cancellationToken = default);
 
         Task<PagedResult<CustomerResponse>> GetCustomersAsync(CustomerQueryRequest request);
 

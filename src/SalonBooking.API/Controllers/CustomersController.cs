@@ -29,11 +29,21 @@ public class CustomersController
 
     [HttpPost]
     [RequiresPermission(PermissionCatalog.CustomersManage)]
-    public async Task<IActionResult> Create(CreateCustomerRequest request)
+    public async Task<IActionResult> Create(CreateCustomerRequest request, CancellationToken cancellationToken)
     {
-        var customer = await _customerService.CreateAsync(request);
+        var customer = await _customerService.CreateAsync(request, cancellationToken);
 
         return Ok(customer);
+    }
+
+    [HttpPost("{id:long}/onboarding")]
+    [RequiresPermission(PermissionCatalog.CustomersManage)]
+    public async Task<IActionResult> ResendOnboarding(
+        long id,
+        ResendCustomerOnboardingRequest request,
+        CancellationToken cancellationToken)
+    {
+        return Ok(await _customerService.ResendOnboardingAsync(id, request.WhatsAppOptIn, cancellationToken));
     }
 
    // [HttpGet]

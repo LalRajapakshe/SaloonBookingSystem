@@ -20,4 +20,6 @@ public string FirstName { get; set; }
     public string? Remarks { get; set; }
 
     public long BranchId { get; set; }
+
+    public bool WhatsAppOptIn { get; set; }
 }

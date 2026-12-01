@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SalonBooking.Application.Features.Customer.DTOs;
 
 public class CustomerResponse
@@ -31,6 +33,18 @@ public class CustomerResponse
     public long BranchId { get; set; }
 
     public string? PhotoPath { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AccountCreated { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? PendingActivation { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OnboardingStatus { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OnboardingMessage { get; set; }
 
     public static CustomerResponse From(SalonBooking.Domain.Entities.Customer customer)
     {

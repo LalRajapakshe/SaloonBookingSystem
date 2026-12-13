@@ -24,6 +24,9 @@ public class CustomerOnboardingConfiguration : IEntityTypeConfiguration<Customer
         builder.Property(x => x.ActivationCodeHash)
             .HasMaxLength(500);
 
+        builder.Property(x => x.ResetCodeHash)
+            .HasMaxLength(500);
+
         builder.HasIndex(x => x.CustomerId)
             .IsUnique()
             .HasDatabaseName("IX_CustomerOnboardings_CustomerId");

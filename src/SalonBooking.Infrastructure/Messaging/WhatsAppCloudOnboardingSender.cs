@@ -31,17 +31,18 @@ public sealed class WhatsAppCloudOnboardingSender : ICustomerOnboardingSender
         _logger = logger;
     }
 
-    public bool IsReady
+    public bool IsReady => ReadyForTemplate(_options.WhatsApp.TemplateName);
+
+    public bool IsPasswordResetReady => ReadyForTemplate(_options.WhatsApp.ResetTemplateName);
+
+    private bool ReadyForTemplate(string? templateName)
     {
-        get
-        {
-            var whatsApp = _options.WhatsApp;
-            return whatsApp.Enabled &&
-                   GraphVersion.IsMatch(whatsApp.GraphApiVersion ?? string.Empty) &&
-                   IsDigits(whatsApp.PhoneNumberId) &&
-                   !string.IsNullOrWhiteSpace(whatsApp.AccessToken) &&
-                   IsTemplateName(whatsApp.TemplateName);
-        }
+        var whatsApp = _options.WhatsApp;
+        return whatsApp.Enabled &&
+               GraphVersion.IsMatch(whatsApp.GraphApiVersion ?? string.Empty) &&
+               IsDigits(whatsApp.PhoneNumberId) &&
+               !string.IsNullOrWhiteSpace(whatsApp.AccessToken) &&
+               IsTemplateName(templateName);
     }
 
     public async Task<CustomerOnboardingSendResult> SendAsync(
@@ -54,13 +55,71 @@ public sealed class WhatsAppCloudOnboardingSender : ICustomerOnboardingSender
         }
 
         var whatsApp = _options.WhatsApp;
+        return await SendTemplateAsync(
+            dispatch.ToDigits,
+            whatsApp.TemplateName.Trim(),
+            whatsApp.TemplateLanguage,
+            [
+                Text(dispatch.GreetingName),
+                Text(dispatch.LoginMobile),
+                Text(dispatch.ActivationCode),
+                Text(dispatch.AppleAppStoreUrl),
+                Text(dispatch.GooglePlayUrl)
+            ],
+            "onboarding",
+            cancellationToken);
+    }
+
+    public Task<CustomerOnboardingSendResult> SendPasswordResetAsync(
+        PasswordResetDispatch dispatch,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsPasswordResetReady)
+        {
+            return Task.FromResult(CustomerOnboardingSendResult.Failed("WhatsApp password reset is not configured."));
+        }
+
+        var whatsApp = _options.WhatsApp;
+        return SendTemplateAsync(
+            dispatch.ToDigits,
+            whatsApp.ResetTemplateName.Trim(),
+            whatsApp.ResetTemplateLanguage,
+            [Text(dispatch.ResetCode), Text(dispatch.ExpiresInMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture))],
+            "password reset",
+            cancellationToken);
+    }
+
+    private async Task<CustomerOnboardingSendResult> SendTemplateAsync(
+        string toDigits,
+        string templateName,
+        string language,
+        object[] parameters,
+        string purpose,
+        CancellationToken cancellationToken)
+    {
+        var whatsApp = _options.WhatsApp;
         var version = whatsApp.GraphApiVersion.Trim();
         var phoneNumberId = whatsApp.PhoneNumberId.Trim();
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
             $"https://graph.facebook.com/{version}/{phoneNumberId}/messages");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", whatsApp.AccessToken.Trim());
-        request.Content = new StringContent(BuildBody(dispatch, whatsApp.TemplateName.Trim(), whatsApp.TemplateLanguage), Encoding.UTF8, "application/json");
+        var payload = new
+        {
+            messaging_product = "whatsapp",
+            to = toDigits,
+            type = "template",
+            template = new
+            {
+                name = templateName,
+                language = new { code = string.IsNullOrWhiteSpace(language) ? "en" : language.Trim() },
+                components = new object[]
+                {
+                    new { type = "body", parameters }
+                }
+            }
+        };
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
         HttpResponseMessage response;
         try
@@ -81,7 +140,8 @@ public sealed class WhatsAppCloudOnboardingSender : ICustomerOnboardingSender
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning(
-                    "WhatsApp onboarding was not accepted. Status code {StatusCode}.",
+                    "WhatsApp {Purpose} was not accepted. Status code {StatusCode}.",
+                    purpose,
                     (int)response.StatusCode);
                 return CustomerOnboardingSendResult.Failed("The WhatsApp service did not accept the message.");
             }
@@ -89,37 +149,6 @@ public sealed class WhatsAppCloudOnboardingSender : ICustomerOnboardingSender
             var providerId = await ReadMessageIdAsync(response, cancellationToken);
             return CustomerOnboardingSendResult.Succeeded(providerId);
         }
-    }
-
-    private static string BuildBody(CustomerOnboardingDispatch dispatch, string templateName, string language)
-    {
-        var payload = new
-        {
-            messaging_product = "whatsapp",
-            to = dispatch.ToDigits,
-            type = "template",
-            template = new
-            {
-                name = templateName,
-                language = new { code = string.IsNullOrWhiteSpace(language) ? "en" : language.Trim() },
-                components = new object[]
-                {
-                    new
-                    {
-                        type = "body",
-                        parameters = new object[]
-                        {
-                            Text(dispatch.GreetingName),
-                            Text(dispatch.LoginMobile),
-                            Text(dispatch.ActivationCode),
-                            Text(dispatch.AppleAppStoreUrl),
-                            Text(dispatch.GooglePlayUrl)
-                        }
-                    }
-                }
-            }
-        };
-        return JsonSerializer.Serialize(payload);
     }
 
     private static object Text(string value) => new { type = "text", text = value };

@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using SalonBooking.Application.Interfaces;
 using SalonBooking.Application.Security;
+using SalonBooking.Domain.Enums;
 using SalonBooking.Persistence.Context;
 
 namespace SalonBooking.API.Authorization;
@@ -28,7 +29,7 @@ public sealed class ActiveAccountMiddleware : IMiddleware
                 .IgnoreQueryFilters()
                 .AsNoTracking()
                 .Where(user => user.UserId == userId && !user.IsDeleted)
-                .Select(user => new { user.IsActive, user.TenantId, user.BranchId, user.IsPlatformAdministrator })
+                .Select(user => new { user.IsActive, user.TenantId, user.BranchId, user.IsPlatformAdministrator, user.UserCategory })
                 .FirstOrDefaultAsync();
 
             if (account is not { IsActive: true })
@@ -36,6 +37,20 @@ public sealed class ActiveAccountMiddleware : IMiddleware
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new { title = "This account is inactive." });
                 return;
+            }
+
+            if (account.UserCategory == UserCategory.Customer)
+            {
+                var pendingActivation = await database.CustomerOnboardings
+                    .IgnoreQueryFilters()
+                    .AsNoTracking()
+                    .AnyAsync(item => item.UserId == userId && !item.IsDeleted && !item.AccountActivated);
+                if (pendingActivation)
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(new { title = "Activate this account before signing in." });
+                    return;
+                }
             }
 
             if (_currentUser.TenantId != account.TenantId)

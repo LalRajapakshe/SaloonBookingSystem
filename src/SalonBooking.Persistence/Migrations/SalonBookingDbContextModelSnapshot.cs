@@ -992,6 +992,25 @@ namespace SalonBooking.Persistence.Migrations
                         .HasMaxLength(128)
                         .HasColumnType("nvarchar(128)");
 
+                    b.Property<string>("ResetCodeHash")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<DateTime?>("ResetConsumedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ResetExpiresAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ResetFailedAttempts")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ResetRequestCount")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("ResetRequestedAt")
+                        .HasColumnType("datetime2");
+
                     b.Property<long>("TenantId")
                         .HasColumnType("bigint");
 

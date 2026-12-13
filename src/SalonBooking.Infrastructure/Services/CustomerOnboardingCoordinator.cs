@@ -74,7 +74,41 @@ public sealed class CustomerOnboardingCoordinator
             throw new IdentityException(
                 "A 10-digit mobile number is required before a sign-in account or WhatsApp message can be created.");
         }
+///////////////////add nem
+        var onboardingConsent = await _context.CustomerOnboardings
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(
+                item => item.CustomerId == customer.CustomerId &&
+                        item.TenantId == tenantId &&
+                        !item.IsDeleted,
+                cancellationToken);
 
+        if (!whatsAppOptIn)
+        {
+            var linkedUser = await _context.Users.IgnoreQueryFilters().AnyAsync(
+                item => item.CustomerId == customer.CustomerId &&
+                        item.TenantId == tenantId &&
+                        !item.IsDeleted,
+                cancellationToken);
+            var hasSavedConsent = onboardingConsent?.WhatsAppOptIn == true;
+            var noConsent = CustomerResponse.From(customer, hasSavedConsent);
+            noConsent.AccountCreated = linkedUser;
+            noConsent.PendingActivation = linkedUser && onboardingConsent?.AccountActivated != true;
+            noConsent.OnboardingStatus = hasSavedConsent
+                ? CustomerOnboardingStatus.NotStarted
+                : CustomerOnboardingStatus.SkippedNoConsent;
+            noConsent.OnboardingMessage = hasSavedConsent
+                ? "No WhatsApp message was sent because consent was not confirmed for this resend request."
+                : "No WhatsApp message was sent because the customer has not given onboarding consent.";
+            return noConsent;
+        }
+
+        if (onboardingConsent?.WhatsAppOptIn != true)
+        {
+            throw new IdentityException(
+                "Record the customer's WhatsApp onboarding consent before resending the message.");
+        }
+/// //////add new
         PreparedOnboarding prepared;
         if (_context.Database.CurrentTransaction != null)
         {
@@ -189,7 +223,7 @@ public sealed class CustomerOnboardingCoordinator
         }
 
         await SaveHandlingCollisionAsync(cancellationToken);
-        return PreparedOnboarding.ForDelivery(customer, onboarding, code, onboarding.WhatsAppOptIn);
+        return PreparedOnboarding.ForDelivery(customer, onboarding, code, whatsAppOptIn);
     }
 
     private async Task<CustomerResponse> DeliverCoreAsync(
@@ -208,7 +242,7 @@ public sealed class CustomerOnboardingCoordinator
         if (!onboarding.WhatsAppOptIn)
         {
             return Finish(prepared, CustomerOnboardingStatus.SkippedNoConsent,
-                "The customer account was created. WhatsApp was not sent because onboarding consent was not given.",
+                "The customer account was created. No WhatsApp message was sent because onboarding consent was not given. The account stays inactive until the customer receives an activation code.",
                 pendingActivation: true);
         }
 
@@ -550,6 +584,8 @@ internal sealed class PreparedOnboarding
 
     public string? PhotoPath { get; init; }
 
+    public bool WhatsAppOptIn { get; set; }
+
     public long? OnboardingId { get; set; }
 
     public string LoginMobile { get; set; } = string.Empty;
@@ -585,6 +621,7 @@ internal sealed class PreparedOnboarding
             TenantId = TenantId,
             BranchId = BranchId,
             PhotoPath = PhotoPath,
+            WhatsAppOptIn = WhatsAppOptIn,
             AccountCreated = AccountCreated,
             PendingActivation = PendingActivation,
             OnboardingStatus = Status,
@@ -629,14 +666,14 @@ internal sealed class PreparedOnboarding
         prepared.OnboardingId = onboarding.CustomerOnboardingId;
         prepared.LoginMobile = customer.MobileNo;
         prepared.ActivationCode = activationCode;
-        prepared.ShouldSend = shouldSend && onboarding.WhatsAppOptIn;
+        prepared.ShouldSend = shouldSend;
         prepared.AccountCreated = true;
         prepared.PendingActivation = true;
-        if (!onboarding.WhatsAppOptIn)
+        if (!shouldSend)
         {
             prepared.Status = CustomerOnboardingStatus.SkippedNoConsent;
             prepared.Message =
-                "The customer account was created. WhatsApp was not sent because onboarding consent was not given.";
+                "The customer account was created. No WhatsApp message was sent because onboarding consent was not given. The account stays inactive until the customer receives an activation code.";
         }
 
         return prepared;

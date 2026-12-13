@@ -37,6 +37,18 @@ public class CustomerOnboarding : TenantEntity
 
     public bool AccountActivated { get; set; }
 
+    public string? ResetCodeHash { get; set; }
+
+    public DateTime? ResetExpiresAt { get; set; }
+
+    public DateTime? ResetConsumedAt { get; set; }
+
+    public int ResetFailedAttempts { get; set; }
+
+    public DateTime? ResetRequestedAt { get; set; }
+
+    public int ResetRequestCount { get; set; }
+
     public Customer? Customer { get; set; }
 
     public User? User { get; set; }

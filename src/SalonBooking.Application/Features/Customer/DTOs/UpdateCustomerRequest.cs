@@ -24,4 +24,8 @@ public class UpdateCustomerRequest
    // public int TenantId { get; set; }
 
     public int BranchId { get; set; }
+
+
+    /// <summary>Null means the client did not change the saved consent preference.</summary>
+    public bool? WhatsAppOptIn { get; set; }
 }

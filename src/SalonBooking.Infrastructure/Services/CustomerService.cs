@@ -8,6 +8,8 @@ using SalonBooking.Application.Documents;
 using SalonBooking.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using CustomerOnboardingStatus =
+    SalonBooking.Application.Features.Customer.CustomerOnboardingStatus;
 
 namespace SalonBooking.Infrastructure.Services;
 
@@ -155,7 +157,12 @@ public class CustomerService : ICustomerService
     .Take(request.PageSize)
     .ToListAsync();
 
-    var items = customers.Select(CustomerResponse.From).ToList();
+   var whatsAppOptIns = await GetWhatsAppOptInsAsync(customers.Select(customer => customer.CustomerId));
+   var items = customers
+       .Select(customer => CustomerResponse.From(
+           customer,
+           whatsAppOptIns.GetValueOrDefault(customer.CustomerId)))
+       .ToList();
 
     return new PagedResult<CustomerResponse>
     {
@@ -174,7 +181,12 @@ public class CustomerService : ICustomerService
             .OrderBy(c => c.CustomerCode)
             .ToListAsync();
 
-        return customers.Select(CustomerResponse.From).ToList();
+        var whatsAppOptIns = await GetWhatsAppOptInsAsync(customers.Select(customer => customer.CustomerId));
+        return customers
+            .Select(customer => CustomerResponse.From(
+                customer,
+                whatsAppOptIns.GetValueOrDefault(customer.CustomerId)))
+            .ToList();
     }
 
 public async Task<CustomerResponse?> GetByIdAsync(long customerId)
@@ -187,7 +199,8 @@ public async Task<CustomerResponse?> GetByIdAsync(long customerId)
                 !item.IsDeleted,
         item => item.BranchId);
 
-    return CustomerResponse.From(customer);
+    var whatsAppOptIn = await GetWhatsAppOptInAsync(customer.CustomerId, tenantId);
+    return CustomerResponse.From(customer, whatsAppOptIn);
 }
 
 public async Task<CustomerResponse> UpdateAsync(
@@ -223,12 +236,15 @@ public async Task<CustomerResponse> UpdateAsync(
                 throw new KeyNotFoundException();    
 
         var mobile = NormalizeOptionalMobile(request.MobileNo);
-        var linkedUser = await _context.Users.IgnoreQueryFilters().AnyAsync(user =>
-            user.CustomerId == customer.CustomerId &&
-            !user.IsDeleted &&
-            user.TenantId == tenantId);
+        var linkedUserId = await _context.Users.IgnoreQueryFilters()
+            .Where(user =>
+                user.CustomerId == customer.CustomerId &&
+                !user.IsDeleted &&
+                user.TenantId == tenantId)
+            .Select(user => (long?)user.UserId)
+            .FirstOrDefaultAsync();
         var currentMobile = string.IsNullOrWhiteSpace(customer.MobileNo) ? null : customer.MobileNo;
-        if (linkedUser && !string.Equals(currentMobile, mobile, StringComparison.Ordinal))
+        if (linkedUserId.HasValue && !string.Equals(currentMobile, mobile, StringComparison.Ordinal))
         {
             throw new IdentityException(
                 "This customer already has a sign-in account. The mobile number was not changed.");
@@ -259,10 +275,113 @@ public async Task<CustomerResponse> UpdateAsync(
     //customer.TenantId = request.TenantId;
     customer.BranchId = branchId; 
 
+    if (request.WhatsAppOptIn.HasValue)
+    {
+        await SaveWhatsAppConsentAsync(customer, linkedUserId, request.WhatsAppOptIn.Value, tenantId);
+    }
+
     await _context.SaveChangesAsync();
 
-    return CustomerResponse.From(customer);
+    var savedConsent = await GetWhatsAppOptInAsync(customer.CustomerId, tenantId);
+
+    return CustomerResponse.From(customer, savedConsent);
 }
+
+private async Task<Dictionary<long, bool>> GetWhatsAppOptInsAsync(IEnumerable<long> customerIds)
+{
+    var ids = customerIds.Distinct().ToArray();
+    if (ids.Length == 0)
+    {
+        return new Dictionary<long, bool>();
+    }
+
+    var tenantId = _currentUserService.RequireTenantId();
+    return await _context.CustomerOnboardings
+        .IgnoreQueryFilters()
+        .Where(item => item.TenantId == tenantId &&
+                       !item.IsDeleted &&
+                       ids.Contains(item.CustomerId))
+        .ToDictionaryAsync(item => item.CustomerId, item => item.WhatsAppOptIn);
+}
+
+private async Task<bool> GetWhatsAppOptInAsync(long customerId, long tenantId)
+{
+    return await _context.CustomerOnboardings
+        .IgnoreQueryFilters()
+        .Where(item => item.TenantId == tenantId &&
+                       item.CustomerId == customerId &&
+                       !item.IsDeleted)
+        .Select(item => (bool?)item.WhatsAppOptIn)
+        .FirstOrDefaultAsync() ?? false;
+}
+
+private async Task SaveWhatsAppConsentAsync(
+    Customer customer,
+    long? linkedUserId,
+    bool whatsAppOptIn,
+    long tenantId)
+{
+    var onboarding = await _context.CustomerOnboardings
+        .IgnoreQueryFilters()
+        .FirstOrDefaultAsync(item =>
+            item.TenantId == tenantId &&
+            item.CustomerId == customer.CustomerId &&
+            !item.IsDeleted);
+
+    // Older customer records may not have an onboarding row yet. Persisting
+    // consent must not create a login account or issue an activation code.
+    if (onboarding == null)
+    {
+        if (!whatsAppOptIn)
+        {
+            return;
+        }
+
+        onboarding = new CustomerOnboarding
+        {
+            TenantId = tenantId,
+            CustomerId = customer.CustomerId,
+            UserId = linkedUserId,
+            WhatsAppOptIn = true,
+            OptInAt = DateTime.UtcNow,
+            DeliveryStatus = CustomerOnboardingStatus.NotStarted
+        };
+        _context.CustomerOnboardings.Add(onboarding);
+        return;
+    }
+
+    onboarding.UserId ??= linkedUserId;
+    if (onboarding.WhatsAppOptIn == whatsAppOptIn)
+    {
+        if (whatsAppOptIn && onboarding.OptInAt == null)
+        {
+            onboarding.OptInAt = DateTime.UtcNow;
+        }
+        return;
+    }
+
+    onboarding.WhatsAppOptIn = whatsAppOptIn;
+    onboarding.OptInAt = whatsAppOptIn ? DateTime.UtcNow : null;
+
+    // This endpoint only records consent. It deliberately does not issue a
+    // new activation code or send a WhatsApp message.
+    if (whatsAppOptIn && onboarding.DeliveryStatus == CustomerOnboardingStatus.SkippedNoConsent)
+    {
+        onboarding.DeliveryStatus = CustomerOnboardingStatus.NotStarted;
+    }
+    else if (!whatsAppOptIn &&
+             onboarding.DeliveryStatus is CustomerOnboardingStatus.Pending
+                 or CustomerOnboardingStatus.NotStarted
+                 or CustomerOnboardingStatus.Failed
+                 or CustomerOnboardingStatus.NotConfigured)
+    {
+        onboarding.DeliveryStatus = CustomerOnboardingStatus.SkippedNoConsent;
+        onboarding.ActivationCodeHash = null;
+        onboarding.ActivationExpiresAt = null;
+        onboarding.ActivationFailedAttempts = 0;
+    }
+}
+
 
 public async Task DeleteAsync(long customerId)
     {

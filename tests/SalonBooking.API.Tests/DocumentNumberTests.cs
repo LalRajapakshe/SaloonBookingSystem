@@ -208,8 +208,17 @@ public sealed class DocumentNumberTests : IAsyncLifetime, IDisposable
     {
         public bool IsReady => false;
 
+        public bool IsPasswordResetReady => false;
+
         public Task<CustomerOnboardingSendResult> SendAsync(
             CustomerOnboardingDispatch dispatch,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(CustomerOnboardingSendResult.Failed("WhatsApp is not configured."));
+        }
+
+        public Task<CustomerOnboardingSendResult> SendPasswordResetAsync(
+            PasswordResetDispatch dispatch,
             CancellationToken cancellationToken = default)
         {
             return Task.FromResult(CustomerOnboardingSendResult.Failed("WhatsApp is not configured."));

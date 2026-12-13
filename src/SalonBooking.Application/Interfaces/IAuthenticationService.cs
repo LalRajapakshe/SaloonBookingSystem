@@ -13,4 +13,12 @@ public interface IAuthenticationService
     Task ActivateCustomerAsync(
         ActivateCustomerRequest request,
         CancellationToken cancellationToken = default);
+
+    Task<ForgotPasswordResponse> RequestPasswordResetAsync(
+        ForgotPasswordRequest request,
+        CancellationToken cancellationToken = default);
+
+    Task ResetPasswordAsync(
+        ResetPasswordRequest request,
+        CancellationToken cancellationToken = default);
 }

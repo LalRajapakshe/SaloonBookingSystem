@@ -54,6 +54,7 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
         }));
         services.AddSingleton<ICustomerOnboardingSender>(_sender);
         services.AddSingleton<ILogger<CustomerOnboardingCoordinator>>(NullLogger<CustomerOnboardingCoordinator>.Instance);
+        services.AddSingleton<ILogger<AuthenticationService>>(NullLogger<AuthenticationService>.Instance);
         services.AddScoped<CustomerOnboardingCoordinator>();
         services.AddScoped<ICustomerService, CustomerService>();
         services.AddSingleton<IJwtTokenService, JwtTokenService>();
@@ -196,6 +197,29 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
         var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
         Assert.Equal(0, await database.Users.IgnoreQueryFilters().CountAsync(item =>
             item.CustomerId == first.CustomerId || item.CustomerId == second.CustomerId));
+    }
+
+    [Fact]
+    public async Task Customer_reads_include_saved_whatsapp_consent()
+    {
+        var branchId = await SeedSalonAsync("TEN-CNS", "BRN-CNS");
+        var service = Customers();
+        var created = await service.CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "Consent",
+            LastName = "Customer",
+            MobileNo = "0773002001",
+            WhatsAppOptIn = true
+        });
+
+        var byId = await service.GetByIdAsync(created.CustomerId);
+        var page = await service.GetCustomersAsync(new CustomerQueryRequest());
+        var all = await service.GetAllAsync();
+
+        Assert.True(byId?.WhatsAppOptIn);
+        Assert.True(Assert.Single(page.Items).WhatsAppOptIn);
+        Assert.True(Assert.Single(all).WhatsAppOptIn);
     }
 
     [Fact]
@@ -464,6 +488,332 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
     }
 
     [Fact]
+    public async Task A_pending_customer_cannot_sign_in_and_staff_login_is_unchanged()
+    {
+        var branchId = await SeedSalonAsync("TEN-PEND", "BRN-PEND");
+        var created = await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "Pending",
+            LastName = "Login",
+            MobileNo = "0773010001",
+            WhatsAppOptIn = true
+        });
+
+        await using var scope = _provider.CreateAsyncScope();
+        var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
+        var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>();
+        var customerUser = await database.Users.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        customerUser.PasswordHash = hasher.HashPassword(customerUser, "KnownPass1");
+        var staff = new User
+        {
+            TenantId = created.TenantId,
+            BranchId = branchId,
+            UserCategory = UserCategory.General,
+            Username = "desk.pending",
+            FirstName = "Desk",
+            LastName = "Staff",
+            Role = "Staff"
+        };
+        staff.PasswordHash = hasher.HashPassword(staff, "StaffPass1");
+        database.Users.Add(staff);
+        await database.SaveChangesAsync();
+
+        var auth = scope.ServiceProvider.GetRequiredService<IAuthenticationService>();
+        var pending = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            auth.LoginAsync(new LoginRequest { Username = "0773010001", Password = "KnownPass1" }));
+        Assert.Contains("Activate", pending.Message);
+        var signedIn = await auth.LoginAsync(new LoginRequest { Username = "desk.pending", Password = "StaffPass1" });
+        Assert.Equal("desk.pending", signedIn.Username);
+
+        var code = _sender.Sent[^1].ActivationCode;
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773010001",
+            ActivationCode = code,
+            Password = "ChosenPass1"
+        });
+        var customerLogin = await auth.LoginAsync(new LoginRequest { Username = "0773010001", Password = "ChosenPass1" });
+        Assert.Equal(created.CustomerId, customerLogin.Profile.CustomerId);
+    }
+
+    [Fact]
+    public async Task Resend_without_consent_does_not_send_or_mark_opt_in()
+    {
+        var branchId = await SeedSalonAsync("TEN-NOC", "BRN-NOC");
+        var created = await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "No",
+            LastName = "Consent",
+            MobileNo = "0773011001",
+            WhatsAppOptIn = false
+        });
+        Assert.Empty(_sender.Sent);
+
+        var resent = await Customers().ResendOnboardingAsync(created.CustomerId, false);
+        Assert.Equal(CustomerOnboardingStatus.SkippedNoConsent, resent.OnboardingStatus);
+        Assert.Empty(_sender.Sent);
+        await using var scope = _provider.CreateAsyncScope();
+        var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
+        var onboarding = await database.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        Assert.False(onboarding.WhatsAppOptIn);
+        Assert.False(onboarding.AccountActivated);
+    }
+
+    [Fact]
+    public async Task Password_reset_replaces_only_a_validated_activated_password()
+    {
+        var branchId = await SeedSalonAsync("TEN-RST", "BRN-RST");
+        var created = await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "Reset",
+            LastName = "Customer",
+            MobileNo = "0773012001",
+            WhatsAppOptIn = true
+        });
+        await using var scope = _provider.CreateAsyncScope();
+        var auth = scope.ServiceProvider.GetRequiredService<IAuthenticationService>();
+        var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
+
+        var pending = await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773012001" });
+        var unknown = await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773099999" });
+        Assert.Equal(pending.Message, unknown.Message);
+        Assert.Empty(_sender.ResetSent);
+        var beforeReset = await database.Users.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        var passwordBefore = beforeReset.PasswordHash;
+        await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773012001",
+            ResetCode = "12345678",
+            Password = "BypassPass1"
+        }));
+        await database.Entry(beforeReset).ReloadAsync();
+        Assert.Equal(passwordBefore, beforeReset.PasswordHash);
+        Assert.False((await database.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId)).AccountActivated);
+
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773012001",
+            ActivationCode = _sender.Sent[^1].ActivationCode,
+            Password = "ChosenPass1"
+        });
+        var requested = await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "+94 77 301 2001" });
+        Assert.Equal(unknown.Message, requested.Message);
+        var resetCode = Assert.Single(_sender.ResetSent).ResetCode;
+        Assert.Equal(8, resetCode.Length);
+        Assert.DoesNotContain(resetCode, requested.Message);
+        var onboarding = await database.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        Assert.NotEqual(resetCode, onboarding.ResetCodeHash);
+        Assert.DoesNotContain(resetCode, onboarding.ResetCodeHash!);
+
+        await auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773012001",
+            ResetCode = resetCode,
+            Password = "Replacement1"
+        });
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            auth.LoginAsync(new LoginRequest { Username = "0773012001", Password = "ChosenPass1" }));
+        var signedIn = await auth.LoginAsync(new LoginRequest { Username = "0773012001", Password = "Replacement1" });
+        Assert.Equal(created.CustomerId, signedIn.Profile.CustomerId);
+        var reused = await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773012001",
+            ResetCode = resetCode,
+            Password = "AnotherPass1"
+        }));
+        Assert.Contains("not valid", reused.Message);
+        await database.Entry(onboarding).ReloadAsync();
+        Assert.Null(onboarding.ResetCodeHash);
+        Assert.True(onboarding.AccountActivated);
+    }
+
+    [Fact]
+    public async Task Expired_invalid_and_locked_reset_codes_do_not_change_the_password()
+    {
+        var branchId = await SeedSalonAsync("TEN-RXP", "BRN-RXP");
+        await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "Reset",
+            LastName = "Limits",
+            MobileNo = "0773013001",
+            WhatsAppOptIn = true
+        });
+        await using var scope = _provider.CreateAsyncScope();
+        var auth = scope.ServiceProvider.GetRequiredService<IAuthenticationService>();
+        var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773013001",
+            ActivationCode = _sender.Sent[^1].ActivationCode,
+            Password = "ChosenPass1"
+        });
+
+        await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773013001" });
+        var code = _sender.ResetSent[^1].ResetCode;
+        var onboarding = await database.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.User!.Username == "0773013001");
+        onboarding.ResetExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+        await database.SaveChangesAsync();
+        var expired = await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773013001",
+            ResetCode = code,
+            Password = "ExpiredPass1"
+        }));
+        Assert.Contains("not valid", expired.Message);
+
+        _sender.ResetSent.Clear();
+        onboarding.ResetRequestedAt = DateTime.UtcNow.AddMinutes(-2);
+        await database.SaveChangesAsync();
+        await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773013001" });
+        var live = _sender.ResetSent[^1].ResetCode;
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+            {
+                MobileNo = "0773013001",
+                ResetCode = "00000000",
+                Password = "WrongPass1"
+            }));
+        }
+
+        await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773013001",
+            ResetCode = live,
+            Password = "LockedPass1"
+        }));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            auth.LoginAsync(new LoginRequest { Username = "0773013001", Password = "LockedPass1" }));
+        var still = await auth.LoginAsync(new LoginRequest { Username = "0773013001", Password = "ChosenPass1" });
+        Assert.Equal("0773013001", still.Username);
+    }
+
+    [Fact]
+    public async Task A_failed_reset_delivery_does_not_change_the_account()
+    {
+        var branchId = await SeedSalonAsync("TEN-RFL", "BRN-RFL");
+        var created = await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = branchId,
+            FirstName = "Reset",
+            LastName = "Failed",
+            MobileNo = "0773014001",
+            WhatsAppOptIn = true
+        });
+        await using var scope = _provider.CreateAsyncScope();
+        var auth = scope.ServiceProvider.GetRequiredService<IAuthenticationService>();
+        var database = scope.ServiceProvider.GetRequiredService<SalonBookingDbContext>();
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773014001",
+            ActivationCode = _sender.Sent[^1].ActivationCode,
+            Password = "ChosenPass1"
+        });
+        var user = await database.Users.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        var password = user.PasswordHash;
+        _sender.FailReset = true;
+        var response = await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773014001" });
+        Assert.Contains("If an activated account", response.Message);
+        Assert.Empty(_sender.ResetSent);
+        await database.Entry(user).ReloadAsync();
+        Assert.Equal(password, user.PasswordHash);
+        var onboarding = await database.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == created.CustomerId);
+        Assert.Null(onboarding.ResetCodeHash);
+        Assert.True(onboarding.AccountActivated);
+
+        _sender.ThrowReset = true;
+        _sender.FailReset = false;
+        await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773014001" });
+        await database.Entry(user).ReloadAsync();
+        Assert.Equal(password, user.PasswordHash);
+        await database.Entry(onboarding).ReloadAsync();
+        Assert.Null(onboarding.ResetCodeHash);
+    }
+
+    [Fact]
+    public async Task Reset_codes_stay_inside_the_salon_and_are_not_sent_when_delivery_is_not_configured()
+    {
+        var firstBranch = await SeedSalonAsync("TEN-R1", "BRN-R1");
+        await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = firstBranch,
+            FirstName = "One",
+            LastName = "Salon",
+            MobileNo = "0773015001",
+            WhatsAppOptIn = true
+        });
+        var firstCode = _sender.Sent[^1].ActivationCode;
+        var secondBranch = await SeedSalonAsync("TEN-R2", "BRN-R2");
+        await Customers().CreateAsync(new CreateCustomerRequest
+        {
+            BranchId = secondBranch,
+            FirstName = "Two",
+            LastName = "Salon",
+            MobileNo = "0773015001",
+            WhatsAppOptIn = true
+        });
+        var secondCode = _sender.Sent[^1].ActivationCode;
+        await using var scope = _provider.CreateAsyncScope();
+        var auth = scope.ServiceProvider.GetRequiredService<IAuthenticationService>();
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773015001",
+            TenantCode = "TEN-R1",
+            ActivationCode = firstCode,
+            Password = "ChosenPass1"
+        });
+        await auth.ActivateCustomerAsync(new ActivateCustomerRequest
+        {
+            MobileNo = "0773015001",
+            TenantCode = "TEN-R2",
+            ActivationCode = secondCode,
+            Password = "ChosenPass1"
+        });
+
+        var ambiguous = await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773015001" });
+        Assert.Empty(_sender.ResetSent);
+        await auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "0773015001", TenantCode = "TEN-R1" });
+        var code = Assert.Single(_sender.ResetSent).ResetCode;
+        await Assert.ThrowsAsync<IdentityException>(() => auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773015001",
+            TenantCode = "TEN-R2",
+            ResetCode = code,
+            Password = "CrossSalon1"
+        }));
+        await auth.ResetPasswordAsync(new ResetPasswordRequest
+        {
+            MobileNo = "0773015001",
+            TenantCode = "TEN-R1",
+            ResetCode = code,
+            Password = "SalonOneNew1"
+        });
+        var first = await auth.LoginAsync(new LoginRequest
+        {
+            Username = "0773015001",
+            Password = "SalonOneNew1",
+            TenantCode = "TEN-R1"
+        });
+        var secondStill = await auth.LoginAsync(new LoginRequest
+        {
+            Username = "0773015001",
+            Password = "ChosenPass1",
+            TenantCode = "TEN-R2"
+        });
+        Assert.NotEqual(first.Profile.TenantId, secondStill.Profile.TenantId);
+        Assert.Contains("If an activated account", ambiguous.Message);
+
+        _sender.IsPasswordResetReady = false;
+        var unavailable = await Assert.ThrowsAsync<IdentityException>(() =>
+            auth.RequestPasswordResetAsync(new ForgotPasswordRequest { MobileNo = "000" }));
+        Assert.Contains("not available", unavailable.Message);
+    }
+
+    [Fact]
     public async Task The_customer_photo_stays_on_the_customer_the_user_links_to()
     {
         var branchId = await SeedSalonAsync("TEN-PHO", "BRN-PHO");
@@ -536,9 +886,13 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
         _user.TenantId = tenant.TenantId;
         _user.BranchId = branch.BranchId;
         _sender.Sent.Clear();
+        _sender.ResetSent.Clear();
         _sender.Fail = false;
+        _sender.FailReset = false;
         _sender.Throw = false;
+        _sender.ThrowReset = false;
         _sender.IsReady = true;
+        _sender.IsPasswordResetReady = true;
         return branch.BranchId;
     }
 
@@ -546,11 +900,19 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
     {
         public bool IsReady { get; set; } = true;
 
+        public bool IsPasswordResetReady { get; set; } = true;
+
         public bool Fail { get; set; }
+
+        public bool FailReset { get; set; }
 
         public bool Throw { get; set; }
 
+        public bool ThrowReset { get; set; }
+
         public List<CustomerOnboardingDispatch> Sent { get; } = [];
+
+        public List<PasswordResetDispatch> ResetSent { get; } = [];
 
         public Task<CustomerOnboardingSendResult> SendAsync(
             CustomerOnboardingDispatch dispatch,
@@ -565,6 +927,25 @@ public sealed class CustomerOnboardingLogicTests : IAsyncLifetime, IDisposable
             return Task.FromResult(Fail
                 ? CustomerOnboardingSendResult.Failed("The WhatsApp service did not accept the message.")
                 : CustomerOnboardingSendResult.Succeeded("wamid.1"));
+        }
+
+        public Task<CustomerOnboardingSendResult> SendPasswordResetAsync(
+            PasswordResetDispatch dispatch,
+            CancellationToken cancellationToken = default)
+        {
+            if (ThrowReset)
+            {
+                throw new HttpRequestException("down");
+            }
+
+            if (!FailReset)
+            {
+                ResetSent.Add(dispatch);
+            }
+
+            return Task.FromResult(FailReset
+                ? CustomerOnboardingSendResult.Failed("The WhatsApp service did not accept the message.")
+                : CustomerOnboardingSendResult.Succeeded("wamid.reset"));
         }
     }
 
@@ -677,5 +1058,68 @@ public sealed class CustomerOnboardingApiTests
         var resent = await client.PostAsJsonAsync($"/api/Customers/{customerId}/onboarding", new { whatsAppOptIn = true });
         Assert.Equal(HttpStatusCode.OK, resent.StatusCode);
         Assert.Equal(1, await _factory.ReadAsync(db => db.Users.IgnoreQueryFilters().CountAsync(item => item.CustomerId == customerId)));
+    }
+
+    [Fact]
+    public async Task Pending_login_is_rejected_reset_does_not_disclose_accounts_and_customer_routes_stay_authorized()
+    {
+        using var client = await _factory.CreateAuthenticatedClientAsync(ApiFactory.BranchUserAName);
+        var created = await client.PostAsJsonAsync("/api/Customers", new
+        {
+            firstName = "Pending",
+            lastName = "Api",
+            mobileNo = "0783000100",
+            whatsAppOptIn = false
+        });
+        created.EnsureSuccessStatusCode();
+        var createdJson = await created.Content.ReadAsStringAsync();
+        using var document = JsonDocument.Parse(createdJson);
+        var customerId = document.RootElement.GetProperty("customerId").GetInt64();
+        Assert.Equal("SkippedNoConsent", document.RootElement.GetProperty("onboardingStatus").GetString());
+        Assert.True(document.RootElement.GetProperty("pendingActivation").GetBoolean());
+        Assert.DoesNotContain("activationCode", createdJson, StringComparison.OrdinalIgnoreCase);
+
+        var hasher = new PasswordHasher<User>();
+        await _factory.ReadAsync(async db =>
+        {
+            var user = await db.Users.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == customerId);
+            user.PasswordHash = hasher.HashPassword(user, "KnownPass1");
+            await db.SaveChangesAsync();
+            return 0;
+        });
+
+        using var anonymous = _factory.CreateClient();
+        var pending = await anonymous.PostAsJsonAsync("/api/Auth/login", new { username = "0783000100", password = "KnownPass1" });
+        Assert.Equal(HttpStatusCode.Unauthorized, pending.StatusCode);
+        var staff = await anonymous.PostAsJsonAsync("/api/Auth/login", new
+        {
+            username = ApiFactory.BranchUserAName,
+            password = ApiFactory.Password
+        });
+        Assert.Equal(HttpStatusCode.OK, staff.StatusCode);
+
+        var forgotKnown = await anonymous.PostAsJsonAsync("/api/Auth/forgot-password", new { mobileNo = "0783000100" });
+        var forgotUnknown = await anonymous.PostAsJsonAsync("/api/Auth/forgot-password", new { mobileNo = "0783099999" });
+        var knownBody = await forgotKnown.Content.ReadAsStringAsync();
+        var unknownBody = await forgotUnknown.Content.ReadAsStringAsync();
+        Assert.Equal(forgotKnown.StatusCode, forgotUnknown.StatusCode);
+        Assert.Equal(knownBody, unknownBody);
+        Assert.Contains("not available", knownBody, StringComparison.OrdinalIgnoreCase);
+
+        var reset = await anonymous.PostAsJsonAsync("/api/Auth/reset-password", new
+        {
+            mobileNo = "0783000100",
+            resetCode = "12345678",
+            password = "BypassPass1"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, reset.StatusCode);
+        var stillPending = await _factory.ReadAsync(db => db.CustomerOnboardings.IgnoreQueryFilters().SingleAsync(item => item.CustomerId == customerId));
+        Assert.False(stillPending.AccountActivated);
+        Assert.Null(stillPending.ResetCodeHash);
+
+        var ownAppointments = await anonymous.GetAsync("/api/CustomerAppointments");
+        Assert.Equal(HttpStatusCode.Unauthorized, ownAppointments.StatusCode);
+        var staffAppointments = await client.GetAsync("/api/CustomerAppointments");
+        Assert.Equal(HttpStatusCode.Forbidden, staffAppointments.StatusCode);
     }
 }

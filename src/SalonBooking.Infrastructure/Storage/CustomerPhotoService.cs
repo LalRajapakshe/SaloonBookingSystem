@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Hosting;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using SalonBooking.Application.Common;
 using SalonBooking.Application.Features.Customer.DTOs;
@@ -60,7 +61,7 @@ public sealed class CustomerPhotoService : ICustomerPhotoService
             DeleteIfSafe(previous);
         }
 
-        return CustomerResponse.From(customer);
+        return await ToResponseAsync(customer, cancellationToken);
     }
 
     public async Task<CustomerPhotoContent?> OpenAsync(
@@ -102,7 +103,7 @@ public sealed class CustomerPhotoService : ICustomerPhotoService
         customer.PhotoPath = null;
         await _context.SaveChangesAsync(cancellationToken);
         DeleteIfSafe(previous);
-        return CustomerResponse.From(customer);
+        return await ToResponseAsync(customer, cancellationToken);
     }
 
     private async Task<Domain.Entities.Customer> RequireCustomerAsync(
@@ -117,6 +118,22 @@ public sealed class CustomerPhotoService : ICustomerPhotoService
                     !item.IsDeleted,
             item => item.BranchId,
             cancellationToken);
+    }
+
+    private async Task<CustomerResponse> ToResponseAsync(
+        Domain.Entities.Customer customer,
+        CancellationToken cancellationToken)
+    {
+        var whatsAppOptIn = await _context.CustomerOnboardings
+            .IgnoreQueryFilters()
+            .Where(item =>
+                item.TenantId == customer.TenantId &&
+                item.CustomerId == customer.CustomerId &&
+                !item.IsDeleted)
+            .Select(item => (bool?)item.WhatsAppOptIn)
+            .FirstOrDefaultAsync(cancellationToken) ?? false;
+
+        return CustomerResponse.From(customer, whatsAppOptIn);
     }
 
     private InspectedImage Inspect(byte[] content)

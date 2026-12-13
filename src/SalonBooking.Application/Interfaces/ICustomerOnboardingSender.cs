@@ -4,8 +4,14 @@ public interface ICustomerOnboardingSender
 {
     bool IsReady { get; }
 
+    bool IsPasswordResetReady { get; }
+
     Task<CustomerOnboardingSendResult> SendAsync(
         CustomerOnboardingDispatch dispatch,
+        CancellationToken cancellationToken = default);
+
+    Task<CustomerOnboardingSendResult> SendPasswordResetAsync(
+        PasswordResetDispatch dispatch,
         CancellationToken cancellationToken = default);
 }
 
@@ -22,6 +28,15 @@ public sealed class CustomerOnboardingDispatch
     public required string AppleAppStoreUrl { get; init; }
 
     public required string GooglePlayUrl { get; init; }
+}
+
+public sealed class PasswordResetDispatch
+{
+    public required string ToDigits { get; init; }
+
+    public required string ResetCode { get; init; }
+
+    public required int ExpiresInMinutes { get; init; }
 }
 
 public sealed class CustomerOnboardingSendResult

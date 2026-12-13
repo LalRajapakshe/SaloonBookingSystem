@@ -34,6 +34,8 @@ public class CustomerResponse
 
     public string? PhotoPath { get; set; }
 
+    public bool WhatsAppOptIn { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? AccountCreated { get; set; }
 
@@ -46,7 +48,9 @@ public class CustomerResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OnboardingMessage { get; set; }
 
-    public static CustomerResponse From(SalonBooking.Domain.Entities.Customer customer)
+    public static CustomerResponse From(
+        SalonBooking.Domain.Entities.Customer customer,
+        bool whatsAppOptIn)
     {
         return new CustomerResponse
         {
@@ -64,7 +68,8 @@ public class CustomerResponse
             CreatedDate = customer.CreatedDate,
             TenantId = customer.TenantId,
             BranchId = customer.BranchId,
-            PhotoPath = customer.PhotoPath
+            PhotoPath = customer.PhotoPath,
+            WhatsAppOptIn = whatsAppOptIn
         };
     }
 }

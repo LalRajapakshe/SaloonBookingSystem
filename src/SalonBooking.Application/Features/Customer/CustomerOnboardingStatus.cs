@@ -1,7 +1,9 @@
 namespace SalonBooking.Application.Features.Customer;
 
 public static class CustomerOnboardingStatus
-{
+{ 
+    public const string NotStarted = "NotStarted";
+
     public const string Pending = "Pending";
 
     public const string Sending = "Sending";

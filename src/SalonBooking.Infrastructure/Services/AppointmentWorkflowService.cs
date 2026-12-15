@@ -452,6 +452,15 @@ public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
             "Availability changed while the booking was being created. Please try again.");
     }
 
+// Generate alternatives only when the complete requested
+// schedule could not be automatically allocated.
+if (!exactMatch)
+{
+    await CreateScheduleProposalsAsync(
+        appointment,
+        cancellationToken);
+}
+
     await transaction.CommitAsync(cancellationToken);
 
     return await MapLoadedAppointmentAsync(
@@ -1616,88 +1625,114 @@ public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
     }
 
     public async Task<AppointmentServiceResponse> ScheduleServiceAsync(
-        long appointmentId,
-        long appointmentServiceId,
-        ScheduleAppointmentServiceRequest request,
-        CancellationToken cancellationToken = default)
+    long appointmentId,
+    long appointmentServiceId,
+    ScheduleAppointmentServiceRequest request,
+    CancellationToken cancellationToken = default)
+{
+    await using var transaction = await _context.Database.BeginTransactionAsync(
+        IsolationLevel.Serializable,
+        cancellationToken);
+
+    // Verify access before locking the appointment row.
+    await RequireOpenAppointmentAsync(
+        appointmentId,
+        cancellationToken);
+
+    // Serialize scheduling operations for this appointment.
+    await LockAppointmentRowAsync(
+        appointmentId,
+        cancellationToken);
+
+    // Reload fresh data after acquiring the lock.
+    _context.ChangeTracker.Clear();
+
+    var appointment = await RequireOpenAppointmentAsync(
+        appointmentId,
+        cancellationToken);
+
+    // Staff must not allocate while customer proposals are pending.
+    await EnsureNoPendingScheduleProposalAsync(
+        appointmentId,
+        cancellationToken);
+
+    var line = await RequireLineAsync(
+        appointmentId,
+        appointmentServiceId,
+        cancellationToken);
+
+    ApplyRowVersion(line, request.RowVersion);
+
+    if (line.IsCancelled || line.LineStatus == ServiceLineStatus.Cancelled)
     {
-        var appointment = await RequireOpenAppointmentAsync(appointmentId, cancellationToken);
-        var line = await RequireLineAsync(appointmentId, appointmentServiceId, cancellationToken);
-        ApplyRowVersion(line, request.RowVersion);
+        throw new SchedulingException("A cancelled service line cannot be scheduled.");
+    }
 
-        if (line.IsCancelled || line.LineStatus == ServiceLineStatus.Cancelled)
-        {
-            throw new SchedulingException("A cancelled service line cannot be scheduled.");
-        }
+    if (line.LineStatus == ServiceLineStatus.Completed)
+    {
+        throw new SchedulingException("A completed service cannot be reassigned.");
+    }
 
-        if (line.LineStatus == ServiceLineStatus.Completed)
-        {
-            throw new SchedulingException("A completed service cannot be reassigned.");
-        }
+    if (request.EndTime <= request.StartTime)
+    {
+        throw new SchedulingException("End time must be after start time.");
+    }
 
-        if (request.EndTime <= request.StartTime)
-        {
-            throw new SchedulingException("End time must be after start time.");
-        }
+    if (DateOnly.FromDateTime(request.StartTime) != appointment.AppointmentDate ||
+        DateOnly.FromDateTime(request.EndTime) != appointment.AppointmentDate)
+    {
+        throw new SchedulingException("The service must be scheduled on the appointment date.");
+    }
 
-        if (DateOnly.FromDateTime(request.StartTime) != appointment.AppointmentDate ||
-            DateOnly.FromDateTime(request.EndTime) != appointment.AppointmentDate)
-        {
-            throw new SchedulingException("The service must be scheduled on the appointment date.");
-        }
+    if ((int)(request.EndTime - request.StartTime).TotalMinutes != line.DurationMinutes)
+    {
+        throw new SchedulingException("The scheduled length must match the service duration.");
+    }
 
-        if ((int)(request.EndTime - request.StartTime).TotalMinutes != line.DurationMinutes)
-        {
-            throw new SchedulingException("The scheduled length must match the service duration.");
-        }
+    await SchedulingGuard.RequireEmployeeAsync(
+        _context,
+        _currentUser,
+        appointment.TenantId,
+        appointment.BranchId,
+        request.EmployeeId,
+        cancellationToken);
 
-        await SchedulingGuard.RequireEmployeeAsync(
-            _context,
-            _currentUser,
-            appointment.TenantId,
-            appointment.BranchId,
-            request.EmployeeId,
-            cancellationToken);
+    var capable = await _context.EmployeeServices.AnyAsync(
+        capability =>
+            capability.EmployeeId == request.EmployeeId &&
+            capability.ServiceId == line.ServiceId &&
+            capability.BranchId == appointment.BranchId &&
+            capability.IsActive,
+        cancellationToken);
 
-        var capable = await _context.EmployeeServices.AnyAsync(
-            capability =>
-                capability.EmployeeId == request.EmployeeId &&
-                capability.ServiceId == line.ServiceId &&
-                capability.BranchId == appointment.BranchId &&
-                capability.IsActive,
-            cancellationToken);
+    if (!capable)
+    {
+        throw new SchedulingException("The employee is not able to perform this service.");
+    }
 
-        if (!capable)
-        {
-            throw new SchedulingException("The employee is not able to perform this service.");
-        }
+    var freeWindows = await EmployeeAvailabilityLoader.GetFreeWindowsAsync(
+        _context,
+        appointment.TenantId,
+        appointment.BranchId,
+        request.EmployeeId,
+        appointment.AppointmentDate,
+        line.AppointmentServiceId,
+        cancellationToken);
 
-        await using var transaction = await _context.Database.BeginTransactionAsync(
-            IsolationLevel.Serializable,
-            cancellationToken);
+    if (!AvailabilityMath.Fits(freeWindows, request.StartTime, request.EndTime))
+    {
+        throw new SchedulingConflictException(
+            "The employee is not available for that time.");
+    }
 
-        var freeWindows = await EmployeeAvailabilityLoader.GetFreeWindowsAsync(
-                _context,
-                appointment.TenantId,
-            appointment.BranchId,
-            request.EmployeeId,
-            appointment.AppointmentDate,
-            line.AppointmentServiceId,
-            cancellationToken);
+    var changed = line.EmployeeId != request.EmployeeId ||
+        line.StartTime != request.StartTime ||
+        line.EndTime != request.EndTime;
 
-        if (!AvailabilityMath.Fits(freeWindows, request.StartTime, request.EndTime))
-        {
-            throw new SchedulingConflictException(
-                "The employee is not available for that time.");
-        }
-
-        var changed = line.EmployeeId != request.EmployeeId ||
-            line.StartTime != request.StartTime ||
-            line.EndTime != request.EndTime;
-
-        if (changed)
-        {
-            _context.AppointmentServiceScheduleHistories.Add(new AppointmentServiceScheduleHistory
+    if (changed)
+    {
+        _context.AppointmentServiceScheduleHistories.Add(
+            new AppointmentServiceScheduleHistory
             {
                 TenantId = appointment.TenantId,
                 BranchId = appointment.BranchId,
@@ -1712,19 +1747,33 @@ public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
                 ChangedByUserId = _currentUser.UserId,
                 Reason = request.Reason
             });
-        }
-
-        var previousEmployeeId = line.EmployeeId;
-        var previousStatus = line.LineStatus;
-        line.EmployeeId = request.EmployeeId;
-        line.StartTime = request.StartTime;
-        line.EndTime = request.EndTime;
-        RecordAssignment(line, previousEmployeeId, previousStatus, request.Reason);
-        TouchRowVersion(line);
-        await SaveProtectingConcurrencyAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return MapLine(line, await LoadScheduleHistoryAsync(line.AppointmentServiceId, cancellationToken));
     }
+
+    var previousEmployeeId = line.EmployeeId;
+    var previousStatus = line.LineStatus;
+
+    line.EmployeeId = request.EmployeeId;
+    line.StartTime = request.StartTime;
+    line.EndTime = request.EndTime;
+
+    RecordAssignment(
+        line,
+        previousEmployeeId,
+        previousStatus,
+        request.Reason);
+
+    TouchRowVersion(line);
+
+    await SaveProtectingConcurrencyAsync(cancellationToken);
+
+    await transaction.CommitAsync(cancellationToken);
+
+    return MapLine(
+        line,
+        await LoadScheduleHistoryAsync(
+            line.AppointmentServiceId,
+            cancellationToken));
+}
 //////////////////////////////////////////////////////////////////////////
 
 private async Task CreateScheduleProposalsAsync(
@@ -1787,6 +1836,25 @@ private async Task CreateScheduleProposalsAsync(
     await _context.SaveChangesAsync(cancellationToken);
 }
 
+private async Task EnsureNoPendingScheduleProposalAsync(
+    long appointmentId,
+    CancellationToken cancellationToken)
+{
+    var hasPendingProposal = await _context.AppointmentScheduleProposals
+        .AnyAsync(
+            proposal =>
+                proposal.AppointmentId == appointmentId &&
+                proposal.Status == "Pending" &&
+                !proposal.IsDeleted,
+            cancellationToken);
+
+    if (hasPendingProposal)
+    {
+        throw new SchedulingException(
+            "This appointment has schedule options awaiting the customer's response. " +
+            "The customer must accept an option before staff can allocate the appointment.");
+    }
+}
 
 //////////////////////////////////////////////////////////////////////////////
     private async Task<Appointment> RequireAppointmentAsync(

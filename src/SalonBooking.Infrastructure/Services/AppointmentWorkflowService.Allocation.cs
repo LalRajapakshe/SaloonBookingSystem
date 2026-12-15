@@ -87,6 +87,9 @@ public sealed partial class AppointmentWorkflowService
         {
             throw new SchedulingException("This appointment can no longer be scheduled.");
         }
+        await EnsureNoPendingScheduleProposalAsync(
+            appointmentId,
+            cancellationToken);
 
         var targetDate = DateOnly.FromDateTime(request.Lines[0].StartTime);
         if (request.Lines.Any(line => DateOnly.FromDateTime(line.StartTime) != targetDate ||

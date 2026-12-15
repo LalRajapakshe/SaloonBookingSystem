@@ -620,7 +620,17 @@ if (!exactMatch)
             .ThenByDescending(appointment => appointment.AppointmentId)
             .ToListAsync(cancellationToken);
 
-        return appointments.Select(MapOwnAppointment).ToList();
+    var responses = appointments
+    .Select(MapOwnAppointment)
+    .ToList();
+
+    await AttachScheduleProposalsAsync(
+    responses,
+    customer,
+    cancellationToken);
+
+     return responses;    
+     //   return appointments.Select(MapOwnAppointment).ToList();
     }
 
     public async Task<CustomerOwnAppointmentResponse> RequestOwnCancellationAsync(
@@ -1233,7 +1243,15 @@ if (!exactMatch)
                 item.CustomerId == customer.CustomerId &&
                 !item.IsDeleted,
                 cancellationToken);
-        return MapOwnAppointment(appointment);
+      var response = MapOwnAppointment(appointment);
+
+        await AttachScheduleProposalsAsync(
+            new List<CustomerOwnAppointmentResponse> { response },
+            customer,
+            cancellationToken);
+
+        return response;          
+     //   return MapOwnAppointment(appointment);
     }
 
     private static CustomerOwnAppointmentResponse MapOwnAppointment(Appointment appointment)
@@ -1265,7 +1283,133 @@ if (!exactMatch)
             CreatedDate = appointment.CreatedDate
         };
     }
+  /////////////////////////////////////////////////////
+            private async Task AttachScheduleProposalsAsync(
+            List<CustomerOwnAppointmentResponse> responses,
+            Customer customer,
+            CancellationToken cancellationToken)
+        {
+            var appointmentIds = responses
+                .Select(item => item.AppointmentId)
+                .Distinct()
+                .ToList();
 
+            if (appointmentIds.Count == 0)
+                return;
+
+            // Retrieve pending proposals belonging to these customer appointments.
+            var proposals = await _context.AppointmentScheduleProposals
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(proposal =>
+                    appointmentIds.Contains(proposal.AppointmentId) &&
+                    proposal.TenantId == customer.TenantId &&
+                    proposal.Status == "Pending" &&
+                    !proposal.IsDeleted)
+                .Include(proposal => proposal.Options)
+                    .ThenInclude(option => option.Lines)
+                        .ThenInclude(line => line.AppointmentService)
+                            .ThenInclude(serviceLine => serviceLine.Service)
+                .OrderByDescending(proposal => proposal.ProposedAt)
+                .ToListAsync(cancellationToken);
+
+            if (proposals.Count == 0)
+                return;
+
+            // Load stylist names separately using the proposed employee IDs.
+            var employeeIds = proposals
+                .SelectMany(proposal => proposal.Options)
+                .SelectMany(option => option.Lines)
+                .Where(line => !line.IsDeleted)
+                .Select(line => line.ProposedEmployeeId)
+                .Distinct()
+                .ToList();
+
+            var employees = await _context.Employees
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(employee =>
+                    employeeIds.Contains(employee.EmployeeId) &&
+                    employee.TenantId == customer.TenantId &&
+                    !employee.IsDeleted)
+                .Select(employee => new
+                {
+                    employee.EmployeeId,
+                    employee.FirstName
+                })
+                .ToDictionaryAsync(
+                    employee => employee.EmployeeId,
+                    employee => employee.FirstName,
+                    cancellationToken);
+
+            // There should be only one active pending proposal per appointment.
+            var proposalsByAppointment = proposals
+                .GroupBy(proposal => proposal.AppointmentId)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.First());
+
+            foreach (var response in responses)
+            {
+                if (!proposalsByAppointment.TryGetValue(
+                        response.AppointmentId,
+                        out var proposal))
+                {
+                    continue;
+                }
+
+                response.ScheduleProposal = new CustomerScheduleProposalResponse
+                {
+                    ProposalId = proposal.AppointmentScheduleProposalId,
+                    Status = proposal.Status,
+                    ProposedAt = proposal.ProposedAt,
+                    ExpiresAt = proposal.ExpiresAt,
+                    RespondedAt = proposal.RespondedAt,
+
+                    Options = proposal.Options
+                        .Where(option =>
+                            !option.IsDeleted &&
+                            option.TenantId == customer.TenantId &&
+                            option.BranchId == proposal.BranchId)
+                        .OrderBy(option => option.OptionNumber)
+                        .Select(option => new CustomerScheduleProposalOptionResponse
+                        {
+                            OptionId = option.AppointmentScheduleProposalOptionId,
+                            OptionNumber = option.OptionNumber,
+                            UsesPreferredStylist = option.UsesPreferredStylist,
+                            DayDifference = option.DayDifference,
+                            MinuteDifference = option.MinuteDifference,
+                            Reason = option.Reason,
+
+                            Lines = option.Lines
+                                .Where(line =>
+                                    !line.IsDeleted &&
+                                    line.TenantId == customer.TenantId &&
+                                    line.BranchId == proposal.BranchId)
+                                .OrderBy(line => line.AppointmentService.Sequence)
+                                .Select(line => new CustomerScheduleProposalLineResponse
+                                {
+                                    AppointmentServiceId = line.AppointmentServiceId,
+                                    ServiceId = line.AppointmentService.ServiceId,
+                                    ServiceName = line.AppointmentService.Service.ServiceName,
+                                    ProposedEmployeeId = line.ProposedEmployeeId,
+
+                                    StylistName = employees.TryGetValue(
+                                        line.ProposedEmployeeId,
+                                        out var stylistName)
+                                            ? stylistName ?? string.Empty
+                                            : string.Empty,
+
+                                    ProposedStartTime = line.ProposedStartTime,
+                                    ProposedEndTime = line.ProposedEndTime
+                                })
+                                .ToList()
+                        })
+                        .ToList()
+                };
+            }
+        }
+  /////////////////////////////////////////////////////
     private async Task AttachCancellationRequestsAsync(
         List<AppointmentResponse> appointments,
         CancellationToken cancellationToken)

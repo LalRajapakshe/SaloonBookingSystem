@@ -186,7 +186,7 @@ namespace SalonBooking.Persistence.Migrations
                     b.Property<DateTime>("ProposedAt")
                         .HasColumnType("datetime2");
 
-                    b.Property<long>("ProposedByUserId")
+                    b.Property<long?>("ProposedByUserId")
                         .HasColumnType("bigint");
 
                     b.Property<DateTime?>("RespondedAt")
@@ -219,7 +219,7 @@ namespace SalonBooking.Persistence.Migrations
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("AppointmentScheduleProposalLineId"));
 
-                    b.Property<long>("AppointmentScheduleProposalId")
+                    b.Property<long>("AppointmentScheduleProposalOptionId")
                         .HasColumnType("bigint");
 
                     b.Property<long>("AppointmentServiceId")
@@ -269,9 +269,9 @@ namespace SalonBooking.Persistence.Migrations
 
                     b.HasKey("AppointmentScheduleProposalLineId");
 
-                    b.HasIndex("AppointmentScheduleProposalId");
-
                     b.HasIndex("AppointmentServiceId");
+
+                    b.HasIndex("AppointmentScheduleProposalOptionId", "AppointmentServiceId");
 
                     b.ToTable("AppointmentScheduleProposalLines", t =>
                         {
@@ -279,6 +279,65 @@ namespace SalonBooking.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_AppointmentScheduleProposalLine_Time", "[ProposedEndTime] > [ProposedStartTime]");
                         });
+                });
+
+            modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentScheduleProposalOption", b =>
+                {
+                    b.Property<long>("AppointmentScheduleProposalOptionId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("AppointmentScheduleProposalOptionId"));
+
+                    b.Property<long>("AppointmentScheduleProposalId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("BranchId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("CreatedBy")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("CreatedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("DayDifference")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("bit");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("bit");
+
+                    b.Property<int>("MinuteDifference")
+                        .HasColumnType("int");
+
+                    b.Property<long?>("ModifiedBy")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime?>("ModifiedDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("OptionNumber")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<long>("TenantId")
+                        .HasColumnType("bigint");
+
+                    b.Property<bool>("UsesPreferredStylist")
+                        .HasColumnType("bit");
+
+                    b.HasKey("AppointmentScheduleProposalOptionId");
+
+                    b.HasIndex("AppointmentScheduleProposalId", "OptionNumber")
+                        .IsUnique();
+
+                    b.ToTable("AppointmentScheduleProposalOptions");
                 });
 
             modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentService", b =>
@@ -2583,9 +2642,9 @@ namespace SalonBooking.Persistence.Migrations
 
             modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentScheduleProposalLine", b =>
                 {
-                    b.HasOne("SalonBooking.Domain.Entities.AppointmentScheduleProposal", "Proposal")
+                    b.HasOne("SalonBooking.Domain.Entities.AppointmentScheduleProposalOption", "Option")
                         .WithMany("Lines")
-                        .HasForeignKey("AppointmentScheduleProposalId")
+                        .HasForeignKey("AppointmentScheduleProposalOptionId")
                         .OnDelete(DeleteBehavior.NoAction)
                         .IsRequired();
 
@@ -2596,6 +2655,17 @@ namespace SalonBooking.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("AppointmentService");
+
+                    b.Navigation("Option");
+                });
+
+            modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentScheduleProposalOption", b =>
+                {
+                    b.HasOne("SalonBooking.Domain.Entities.AppointmentScheduleProposal", "Proposal")
+                        .WithMany("Options")
+                        .HasForeignKey("AppointmentScheduleProposalId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
 
                     b.Navigation("Proposal");
                 });
@@ -3132,6 +3202,11 @@ namespace SalonBooking.Persistence.Migrations
                 });
 
             modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentScheduleProposal", b =>
+                {
+                    b.Navigation("Options");
+                });
+
+            modelBuilder.Entity("SalonBooking.Domain.Entities.AppointmentScheduleProposalOption", b =>
                 {
                     b.Navigation("Lines");
                 });

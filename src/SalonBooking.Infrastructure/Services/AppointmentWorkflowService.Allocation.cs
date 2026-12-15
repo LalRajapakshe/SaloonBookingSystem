@@ -73,6 +73,7 @@ public sealed partial class AppointmentWorkflowService
             throw new SchedulingException("Choose an allocation before saving.");
         }
 
+
         await RequireAppointmentAsync(appointmentId, cancellationToken);
         await using var transaction = await _context.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable,
@@ -83,13 +84,53 @@ public sealed partial class AppointmentWorkflowService
             .Include(item => item.AppointmentServices)
             .FirstAsync(item => item.AppointmentId == appointmentId && !item.IsDeleted, cancellationToken);
         EnsureBranchAccess(appointment);
+
         if (!IsOpenBooking(appointment.Status))
         {
             throw new SchedulingException("This appointment can no longer be scheduled.");
         }
-        await EnsureNoPendingScheduleProposalAsync(
+
+            await EnsureNoPendingScheduleProposalAsync(
             appointmentId,
             cancellationToken);
+
+        // Every active, non-cancelled, incomplete service
+        // that still requires scheduling must be included.
+        var requiredLineIds = appointment.AppointmentServices
+            .Where(line =>
+                !line.IsDeleted &&
+                !line.IsCancelled &&
+                line.LineStatus != ServiceLineStatus.Cancelled &&
+                line.LineStatus != ServiceLineStatus.Completed &&
+                !SchedulingStateCalculator.IsFullyScheduled(
+                    line.EmployeeId,
+                    line.StartTime,
+                    line.EndTime,
+                    line.IsCancelled))
+            .Select(line => line.AppointmentServiceId)
+            .ToHashSet();
+
+        // Reject duplicate service-line IDs.
+        var requestedLineIds = request.Lines
+            .Select(line => line.AppointmentServiceId)
+            .ToList();
+
+        if (requestedLineIds.Count != requestedLineIds.Distinct().Count())
+        {
+            throw new SchedulingException(
+                "A service line cannot appear more than once in an allocation.");
+        }
+
+        // Reject incomplete allocations.
+        var missingLineIds = requiredLineIds
+            .Except(requestedLineIds)
+            .ToList();
+
+        if (missingLineIds.Count > 0)
+        {
+            throw new SchedulingException(
+                "All unscheduled service lines must be included in the allocation.");
+        }
 
         var targetDate = DateOnly.FromDateTime(request.Lines[0].StartTime);
         if (request.Lines.Any(line => DateOnly.FromDateTime(line.StartTime) != targetDate ||
@@ -200,6 +241,7 @@ public sealed partial class AppointmentWorkflowService
         await transaction.CommitAsync(cancellationToken);
         return await MapLoadedAppointmentAsync(appointment, cancellationToken);
     }
+    /////////////////////////////////////////////////
 
     private void EnsureBranchAccess(Appointment appointment)
     {

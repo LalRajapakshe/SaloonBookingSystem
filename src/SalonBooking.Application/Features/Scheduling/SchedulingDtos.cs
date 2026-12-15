@@ -377,7 +377,58 @@ public static class AllocationRanker
             : "No suitable time on the requested date. Nearest available day.";
     }
 }
+/////////
 
+public sealed class CustomerScheduleProposalResponse
+{
+    public long ProposalId { get; set; }
+
+    public string Status { get; set; } = string.Empty;
+
+    public DateTime ProposedAt { get; set; }
+
+    public DateTime ExpiresAt { get; set; }
+
+    public DateTime? RespondedAt { get; set; }
+
+    public List<CustomerScheduleProposalOptionResponse> Options { get; set; } = [];
+}
+
+public sealed class CustomerScheduleProposalOptionResponse
+{
+    public long OptionId { get; set; }
+
+    public int OptionNumber { get; set; }
+
+    public bool UsesPreferredStylist { get; set; }
+
+    public int DayDifference { get; set; }
+
+    public int MinuteDifference { get; set; }
+
+    public string? Reason { get; set; }
+
+    public List<CustomerScheduleProposalLineResponse> Lines { get; set; } = [];
+}
+
+public sealed class CustomerScheduleProposalLineResponse
+{
+    public long AppointmentServiceId { get; set; }
+
+    public long ServiceId { get; set; }
+
+    public string ServiceName { get; set; } = string.Empty;
+
+    public long ProposedEmployeeId { get; set; }
+
+    public string StylistName { get; set; } = string.Empty;
+
+    public DateTime ProposedStartTime { get; set; }
+
+    public DateTime ProposedEndTime { get; set; }
+}
+
+/////////////////////////////////////////////////
 public sealed class CustomerOwnAppointmentResponse
 {
     public long AppointmentId { get; set; }
@@ -405,6 +456,8 @@ public sealed class CustomerOwnAppointmentResponse
     public string CancellationRequest { get; set; } = CustomerCancellationRequest.None;
 
     public DateTime CreatedDate { get; set; }
+
+    public CustomerScheduleProposalResponse? ScheduleProposal { get; set; }
 }
 
 public sealed class AppointmentResponse
@@ -441,6 +494,8 @@ public sealed class AppointmentResponse
     public List<AppointmentServiceResponse> Services { get; set; } = [];
 
     public List<AppointmentStatusHistoryResponse> StatusHistory { get; set; } = [];
+
+    public CustomerScheduleProposalResponse? ScheduleProposal { get; set; }
 }
 
 public sealed class AppointmentServiceResponse

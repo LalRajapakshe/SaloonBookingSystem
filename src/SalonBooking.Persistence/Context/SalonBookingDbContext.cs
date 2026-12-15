@@ -72,6 +72,18 @@ public DbSet<ActiveRentalCharge> ActiveRentalCharges => Set<ActiveRentalCharge>(
 public DbSet<ServiceFeedback> ServiceFeedback => Set<ServiceFeedback>();
 public DbSet<CustomerOnboarding> CustomerOnboardings => Set<CustomerOnboarding>();
 
+//public DbSet<AppointmentScheduleProposal> AppointmentScheduleProposals => Set<AppointmentScheduleProposal>();
+//public DbSet<AppointmentScheduleProposalLine> AppointmentScheduleProposalLines => Set<AppointmentScheduleProposalLine>();
+
+public DbSet<AppointmentScheduleProposal> AppointmentScheduleProposals
+    => Set<AppointmentScheduleProposal>();
+
+public DbSet<AppointmentScheduleProposalOption> AppointmentScheduleProposalOptions
+    => Set<AppointmentScheduleProposalOption>();
+
+public DbSet<AppointmentScheduleProposalLine> AppointmentScheduleProposalLines
+    => Set<AppointmentScheduleProposalLine>();
+
     //public DbSet<Branch> Branches { get; set; }
 protected override void OnModelCreating(ModelBuilder modelBuilder)
 {
@@ -111,6 +123,22 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
         modelBuilder.ApplyConfiguration(new ActiveRentalChargeConfiguration());
         modelBuilder.ApplyConfiguration(new ServiceFeedbackConfiguration());
         modelBuilder.ApplyConfiguration(new CustomerOnboardingConfiguration());
+
+   /*      modelBuilder.ApplyConfiguration(
+    new AppointmentScheduleProposalConfiguration());
+
+        modelBuilder.ApplyConfiguration(
+    new AppointmentScheduleProposalLineConfiguration()); */
+
+    modelBuilder.ApplyConfiguration(
+        new AppointmentScheduleProposalConfiguration());
+
+    modelBuilder.ApplyConfiguration(
+        new AppointmentScheduleProposalOptionConfiguration());
+
+    modelBuilder.ApplyConfiguration(
+        new AppointmentScheduleProposalLineConfiguration());
+
 
         var rowVersion = modelBuilder.Entity<AppointmentService>().Property(x => x.RowVersion);
         var billVersion = modelBuilder.Entity<Bill>().Property(x => x.RowVersion);
@@ -290,6 +318,26 @@ protected override void OnModelCreating(ModelBuilder modelBuilder)
         .HasQueryFilter(x =>
             !x.IsDeleted &&
             x.TenantId == _tenantId);
+
+    modelBuilder.Entity<AppointmentScheduleProposal>()
+    .HasQueryFilter(x =>
+        !x.IsDeleted &&
+        x.TenantId == _tenantId &&
+        (!_filterByBranch || x.BranchId == _branchId));
+
+//////////////////////////////////////////////
+    modelBuilder.Entity<AppointmentScheduleProposalOption>()
+    .HasQueryFilter(x =>
+        !x.IsDeleted &&
+        x.TenantId == _tenantId &&
+        (!_filterByBranch || x.BranchId == _branchId));
+
+   modelBuilder.Entity<AppointmentScheduleProposalLine>()
+    .HasQueryFilter(x =>
+        !x.IsDeleted &&
+        x.TenantId == _tenantId &&
+        (!_filterByBranch || x.BranchId == _branchId));
+////////         
 }
 
 public override async Task<int> SaveChangesAsync(

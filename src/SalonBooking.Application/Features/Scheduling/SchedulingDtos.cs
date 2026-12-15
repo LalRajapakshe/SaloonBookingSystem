@@ -17,7 +17,29 @@ public sealed class AppointmentQueryRequest
     public int PageSize { get; set; } = 20;
 }
 
+
 public sealed class CreateOwnAppointmentRequest
+{
+    public long BranchId { get; set; }
+
+    public DateOnly AppointmentDate { get; set; }
+
+    // Requested starting time for the complete appointment.
+    public DateTime? PreferredStartTime { get; set; }
+
+    // Services selected by the customer.
+    public List<CreateOwnAppointmentServiceRequest> Services { get; set; } = [];
+
+    public string? Notes { get; set; }
+
+    // Legacy fields retained temporarily for the existing customer app.
+    public long ServiceId { get; set; }
+
+    public long? PreferredEmployeeId { get; set; }
+}
+
+
+/* public sealed class CreateOwnAppointmentRequest
 {
     public long ServiceId { get; set; }
 
@@ -31,7 +53,7 @@ public sealed class CreateOwnAppointmentRequest
 
     public string? Notes { get; set; }
 }
-
+ */
 public sealed class CustomerServiceChoiceResponse
 {
     public long ServiceId { get; set; }
@@ -667,4 +689,12 @@ public sealed class AvailabilitySlotResponse
     public DateTime StartTime { get; set; }
 
     public DateTime EndTime { get; set; }
+}
+
+
+public sealed class CreateOwnAppointmentServiceRequest
+{
+    public long ServiceId { get; set; }
+
+    public long? PreferredEmployeeId { get; set; }
 }

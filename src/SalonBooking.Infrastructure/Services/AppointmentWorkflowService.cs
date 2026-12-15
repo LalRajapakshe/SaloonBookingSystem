@@ -155,8 +155,312 @@ public sealed partial class AppointmentWorkflowService : IAppointmentWorkflowSer
 
         return services;
     }
+////////////////////////////////////////////////////////////////////////
 
-    public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
+public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
+    CreateOwnAppointmentRequest request,
+    CancellationToken cancellationToken = default)
+{
+    var customer = await RequireSignedInCustomerAsync(cancellationToken);
+
+    if (request.AppointmentDate == default)
+        throw new SchedulingException("Appointment date is required.");
+
+    if (request.PreferredStartTime == null)
+        throw new SchedulingException("A preferred time is required.");
+
+    // Support both the new multi-service payload and the legacy single-service payload.
+    var requestedServices = request.Services ?? [];
+
+    var hasNewServices = requestedServices.Count > 0;
+    var hasLegacyService = request.ServiceId > 0 ||
+                           request.PreferredEmployeeId.HasValue;
+
+    if (hasNewServices && hasLegacyService)
+        throw new SchedulingException(
+            "Send either Services or the legacy ServiceId fields, not both.");
+
+    if (!hasNewServices && request.ServiceId > 0)
+    {
+        requestedServices =
+        [
+            new CreateOwnAppointmentServiceRequest
+            {
+                ServiceId = request.ServiceId,
+                PreferredEmployeeId = request.PreferredEmployeeId
+            }
+        ];
+    }
+
+    if (requestedServices.Count == 0)
+        throw new SchedulingException("Select at least one service.");
+
+    if (requestedServices.Any(item => item.ServiceId <= 0))
+        throw new SchedulingException("Every selected service must have a valid service ID.");
+
+    if (requestedServices.Select(item => item.ServiceId).Distinct().Count()
+        != requestedServices.Count)
+        throw new SchedulingException("The same service cannot be selected more than once.");
+
+    var branchId = request.BranchId > 0
+        ? request.BranchId
+        : customer.BranchId;
+
+    var branch = await _context.Branches
+        .IgnoreQueryFilters()
+        .FirstOrDefaultAsync(
+            item => item.BranchId == branchId &&
+                    item.TenantId == customer.TenantId &&
+                    item.IsActive &&
+                    !item.IsDeleted &&
+                    item.IsCustomerVisible,
+            cancellationToken);
+
+    if (branch == null)
+        throw new SchedulingException("That studio is not available.");
+
+    // Load and validate every selected service.
+    var serviceIds = requestedServices
+        .Select(item => item.ServiceId)
+        .ToList();
+
+    var services = await _context.Services
+        .IgnoreQueryFilters()
+        .Where(item =>
+            serviceIds.Contains(item.ServiceId) &&
+            item.TenantId == customer.TenantId &&
+            item.BranchId == branch.BranchId &&
+            item.IsActive &&
+            !item.IsDeleted &&
+            item.IsCustomerVisible)
+        .ToListAsync(cancellationToken);
+
+    if (services.Count != requestedServices.Count)
+        throw new SchedulingException(
+            "One or more selected services are unavailable at this studio.");
+
+    var servicesById = services.ToDictionary(item => item.ServiceId);
+
+    // Preserve the order selected by the customer.
+    var orderedServices = requestedServices
+        .Select(item => new
+        {
+            Request = item,
+            Service = servicesById[item.ServiceId]
+        })
+        .ToList();
+
+    var notes = string.IsNullOrWhiteSpace(request.Notes)
+        ? null
+        : request.Notes.Trim();
+
+    if (notes is { Length: > 1000 })
+        notes = notes[..1000];
+
+    await using var transaction =
+        await _context.Database.BeginTransactionAsync(
+            IsolationLevel.Serializable,
+            cancellationToken);
+
+    // Determine each service's requested time.
+    // Services are arranged consecutively from the requested start time.
+    var requestedStart = request.PreferredStartTime.Value;
+    var cursor = requestedStart;
+
+    var preparedLines = new List<AppointmentService>();
+
+    foreach (var item in orderedServices)
+    {
+        var service = item.Service;
+        var preferredEnd = cursor.AddMinutes(service.DurationMinutes);
+
+        ValidatePreferredTimes(
+            request.AppointmentDate,
+            cursor,
+            preferredEnd);
+
+        var eligible = await EligibleStylistIdsAsync(
+            customer.TenantId,
+            branch.BranchId,
+            service.ServiceId,
+            cancellationToken);
+
+        if (eligible.Count == 0)
+            throw new SchedulingException(
+                $"No eligible stylist is configured for {service.ServiceName}.");
+
+        var preferredEmployeeId = item.Request.PreferredEmployeeId;
+
+        if (preferredEmployeeId is > 0 &&
+            !eligible.Contains(preferredEmployeeId.Value))
+        {
+            throw new SchedulingException(
+                $"The selected stylist cannot perform {service.ServiceName}.");
+        }
+
+        var line = new AppointmentService
+        {
+            TenantId = customer.TenantId,
+            BranchId = branch.BranchId,
+            ServiceId = service.ServiceId,
+            DurationMinutes = service.DurationMinutes,
+            UnitPrice = service.Price,
+            Sequence = preparedLines.Count + 1,
+            PreferredEmployeeId = preferredEmployeeId is > 0
+                ? preferredEmployeeId
+                : null,
+            PreferredStartTime = cursor,
+            PreferredEndTime = preferredEnd,
+            LineStatus = ServiceLineStatus.Pending
+        };
+
+        preparedLines.Add(line);
+        cursor = preferredEnd;
+    }
+
+    // Check whether the COMPLETE requested schedule can be allocated.
+    // Do not allocate individual services if another service cannot fit.
+    var availability = new Dictionary<long, IReadOnlyList<TimeRange>>();
+    var placements = new List<(long EmployeeId, DateTime Start, DateTime End)>();
+    var selectedEmployees = new List<long>();
+
+    var exactMatch = true;
+
+    foreach (var line in preparedLines)
+    {
+        var eligible = await EligibleStylistIdsAsync(
+            customer.TenantId,
+            branch.BranchId,
+            line.ServiceId,
+            cancellationToken);
+
+        var candidates = line.PreferredEmployeeId is > 0
+            ? new List<long> { line.PreferredEmployeeId.Value }
+            : eligible;
+
+        long? selectedEmployeeId = null;
+
+        foreach (var employeeId in candidates)
+        {
+            if (!availability.TryGetValue(employeeId, out var free))
+            {
+                free = await EmployeeAvailabilityLoader.GetFreeWindowsAsync(
+                    _context,
+                    customer.TenantId,
+                    branch.BranchId,
+                    employeeId,
+                    request.AppointmentDate,
+                    excludedAppointmentServiceId: null,
+                    cancellationToken);
+
+                availability[employeeId] = free;
+            }
+
+            var alreadyPlaced = placements
+                .Where(item => item.EmployeeId == employeeId)
+                .Select(item => new TimeRange(item.Start, item.End))
+                .ToList();
+
+            var remaining = AvailabilityMath.Subtract(free, alreadyPlaced);
+
+            if (AvailabilityMath.Fits(
+                remaining,
+                line.PreferredStartTime!.Value,
+                line.PreferredEndTime!.Value))
+            {
+                selectedEmployeeId = employeeId;
+                break;
+            }
+        }
+
+        if (selectedEmployeeId is null)
+        {
+            exactMatch = false;
+            break;
+        }
+
+        selectedEmployees.Add(selectedEmployeeId.Value);
+
+        placements.Add((
+            selectedEmployeeId.Value,
+            line.PreferredStartTime!.Value,
+            line.PreferredEndTime!.Value));
+    }
+
+    var appointment = new Appointment
+    {
+        TenantId = customer.TenantId,
+        BranchId = branch.BranchId,
+        CustomerId = customer.CustomerId,
+        AppointmentDate = request.AppointmentDate,
+        Status = AppointmentStatus.Pending,
+        Notes = notes
+    };
+
+    _context.Appointments.Add(appointment);
+
+    AddStatusHistory(
+        appointment,
+        null,
+        AppointmentStatus.Pending,
+        CustomerBookingRequest.RequestedReason);
+
+    for (var index = 0; index < preparedLines.Count; index++)
+    {
+        var line = preparedLines[index];
+
+        line.Appointment = appointment;
+
+        if (exactMatch)
+        {
+            var previousEmployeeId = line.EmployeeId;
+            var previousStatus = line.LineStatus;
+
+            line.EmployeeId = selectedEmployees[index];
+            line.StartTime = line.PreferredStartTime;
+            line.EndTime = line.PreferredEndTime;
+
+            RecordAssignment(
+                line,
+                previousEmployeeId,
+                previousStatus,
+                "Automatically allocated at the customer's requested time.");
+        }
+
+        PrepareInsertedRowVersion(line);
+
+        _context.AppointmentServices.Add(line);
+
+        if (!exactMatch)
+        {
+            AddLineStatusHistory(
+                line,
+                null,
+                ServiceLineStatus.Pending,
+                "Initial",
+                "Service added. Awaiting schedule options.");
+        }
+    }
+
+    try
+    {
+        await _context.SaveChangesAsync(cancellationToken);
+    }
+    catch (DbUpdateConcurrencyException)
+    {
+        throw new SchedulingConflictException(
+            "Availability changed while the booking was being created. Please try again.");
+    }
+
+    await transaction.CommitAsync(cancellationToken);
+
+    return await MapLoadedAppointmentAsync(
+        appointment,
+        cancellationToken);
+}
+
+/////////////////////////////////////////////////////////////////////////
+/*     public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
         CreateOwnAppointmentRequest request,
         CancellationToken cancellationToken = default)
     {
@@ -284,7 +588,7 @@ public sealed partial class AppointmentWorkflowService : IAppointmentWorkflowSer
         AddLineStatusHistory(line, null, ServiceLineStatus.Pending, "Initial", "Service added.");
         await _context.SaveChangesAsync(cancellationToken);
         return await MapLoadedAppointmentAsync(appointment, cancellationToken);
-    }
+    } */
 
     public async Task<IReadOnlyList<CustomerOwnAppointmentResponse>> ListOwnAppointmentsAsync(
         CancellationToken cancellationToken = default)
@@ -1421,7 +1725,70 @@ public sealed partial class AppointmentWorkflowService : IAppointmentWorkflowSer
         await transaction.CommitAsync(cancellationToken);
         return MapLine(line, await LoadScheduleHistoryAsync(line.AppointmentServiceId, cancellationToken));
     }
+//////////////////////////////////////////////////////////////////////////
 
+private async Task CreateScheduleProposalsAsync(
+    Appointment appointment,
+    CancellationToken cancellationToken)
+{
+    var recommendations = await RecommendAllocationAsync(
+        appointment.AppointmentId,
+        cancellationToken);
+
+    if (recommendations.Options.Count == 0)
+    {
+        return;
+    }
+
+    var proposedAt = DateTime.UtcNow;
+
+    var proposal = new AppointmentScheduleProposal
+    {
+        TenantId = appointment.TenantId,
+        BranchId = appointment.BranchId,
+        AppointmentId = appointment.AppointmentId,
+        ProposedByUserId = null,
+        Status = "Pending",
+        ProposedAt = proposedAt,
+        ExpiresAt = proposedAt.AddMinutes(30)
+    };
+
+    foreach (var recommendation in recommendations.Options)
+    {
+        var option = new AppointmentScheduleProposalOption
+        {
+            TenantId = appointment.TenantId,
+            BranchId = appointment.BranchId,
+            OptionNumber = recommendation.Rank,
+            UsesPreferredStylist = recommendation.UsesPreferredStylist,
+            DayDifference = recommendation.DayDifference,
+            MinuteDifference = recommendation.MinuteDifference,
+            Reason = recommendation.Reason
+        };
+
+        foreach (var recommendedLine in recommendation.Lines)
+        {
+            option.Lines.Add(new AppointmentScheduleProposalLine
+            {
+                TenantId = appointment.TenantId,
+                BranchId = appointment.BranchId,
+                AppointmentServiceId = recommendedLine.AppointmentServiceId,
+                ProposedEmployeeId = recommendedLine.EmployeeId,
+                ProposedStartTime = recommendedLine.StartTime,
+                ProposedEndTime = recommendedLine.EndTime
+            });
+        }
+
+        proposal.Options.Add(option);
+    }
+
+    _context.AppointmentScheduleProposals.Add(proposal);
+
+    await _context.SaveChangesAsync(cancellationToken);
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
     private async Task<Appointment> RequireAppointmentAsync(
         long appointmentId,
         CancellationToken cancellationToken)

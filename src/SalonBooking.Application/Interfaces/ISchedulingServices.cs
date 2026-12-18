@@ -102,6 +102,17 @@ public interface IAppointmentWorkflowService
         long appointmentId,
         long appointmentServiceId,
         ScheduleAppointmentServiceRequest request,
+        CancellationToken cancellationToken = default); 
+   
+    Task<CustomerOwnAppointmentResponse> AcceptOwnScheduleProposalAsync(
+        long appointmentId,
+        long proposalId,
+        long optionId,
+        CancellationToken cancellationToken = default);
+
+    Task<CustomerOwnAppointmentResponse> RejectOwnScheduleProposalAsync(
+        long appointmentId,
+        long proposalId,
         CancellationToken cancellationToken = default);
 }
 

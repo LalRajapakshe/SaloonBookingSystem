@@ -53,4 +53,36 @@ public class CustomerAppointmentsController : ControllerBase
         await _feedback.EnsureCustomerMayContinueAsync(cancellationToken);
         return Ok(await _appointments.RequestOwnCancellationAsync(id, cancellationToken));
     }
+
+[HttpPost("{appointmentId:long}/schedule-proposals/{proposalId:long}/accept/{optionId:long}")]
+[RequiresPermission(PermissionCatalog.CustomerAppointmentsCreate)]
+public async Task<IActionResult> AcceptScheduleProposal(
+    long appointmentId,
+    long proposalId,
+    long optionId,
+    CancellationToken cancellationToken)
+{
+    await _feedback.EnsureCustomerMayContinueAsync(cancellationToken);
+
+    return Ok(await _appointments.AcceptOwnScheduleProposalAsync(
+        appointmentId,
+        proposalId,
+        optionId,
+        cancellationToken));
+}
+
+[HttpPost("{appointmentId:long}/schedule-proposals/{proposalId:long}/reject")]
+[RequiresPermission(PermissionCatalog.CustomerAppointmentsCreate)]
+public async Task<IActionResult> RejectScheduleProposal(
+    long appointmentId,
+    long proposalId,
+    CancellationToken cancellationToken)
+    {
+        await _feedback.EnsureCustomerMayContinueAsync(cancellationToken);
+
+        return Ok(await _appointments.RejectOwnScheduleProposalAsync(
+            appointmentId,
+            proposalId,
+            cancellationToken));
+    }
 }

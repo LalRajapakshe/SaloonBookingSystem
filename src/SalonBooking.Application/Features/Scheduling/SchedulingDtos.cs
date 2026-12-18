@@ -339,8 +339,8 @@ public static class AllocationRanker
         var pool = sameDay.Count > 0 ? sameDay : choices;
         return pool
             .OrderBy(choice => choice.DayDifference)
-            .ThenBy(choice => choice.MinuteDifference)
             .ThenByDescending(choice => choice.UsesPreferredStylist)
+            .ThenBy(choice => choice.MinuteDifference)
             .ThenBy(choice => choice.FirstStart)
             .Take(take)
             .Select((choice, index) => new AllocationOptionResponse

@@ -1511,6 +1511,7 @@ if (!exactMatch)
         return await _context.Appointments
             .IgnoreQueryFilters()
             .Include(item => item.StatusHistory)
+            .Include(item => item.AppointmentServices)
             .FirstAsync(item =>
                 item.AppointmentId == appointmentId &&
                 item.CustomerId == customer.CustomerId &&
@@ -1984,15 +1985,18 @@ private async Task EnsureNoPendingScheduleProposalAsync(
     long appointmentId,
     CancellationToken cancellationToken)
 {
-    var hasPendingProposal = await _context.AppointmentScheduleProposals
-        .AnyAsync(
+    var now = DateTime.UtcNow;
+
+    var hasActivePendingProposal =
+        await _context.AppointmentScheduleProposals.AnyAsync(
             proposal =>
                 proposal.AppointmentId == appointmentId &&
                 proposal.Status == "Pending" &&
+                proposal.ExpiresAt > now &&
                 !proposal.IsDeleted,
             cancellationToken);
 
-    if (hasPendingProposal)
+    if (hasActivePendingProposal)
     {
         throw new SchedulingException(
             "This appointment has schedule options awaiting the customer's response. " +

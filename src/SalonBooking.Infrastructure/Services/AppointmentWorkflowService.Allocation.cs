@@ -63,184 +63,248 @@ public sealed partial class AppointmentWorkflowService
         return response;
     }
 
-    public async Task<AppointmentResponse> ApplyAllocationAsync(
-        long appointmentId,
-        ApplyAllocationRequest request,
-        CancellationToken cancellationToken = default)
-    {
-        if (request.Lines.Count == 0)
+
+        public async Task<AppointmentResponse> ApplyAllocationAsync(
+            long appointmentId,
+            ApplyAllocationRequest request,
+            CancellationToken cancellationToken = default)
         {
-            throw new SchedulingException("Choose an allocation before saving.");
-        }
+            if (request.Lines.Count == 0)
+            {
+                throw new SchedulingException("Choose an allocation before saving.");
+            }
 
+            await RequireAppointmentAsync(appointmentId, cancellationToken);
 
-        await RequireAppointmentAsync(appointmentId, cancellationToken);
-        await using var transaction = await _context.Database.BeginTransactionAsync(
-            System.Data.IsolationLevel.Serializable,
-            cancellationToken);
-        await LockAppointmentRowAsync(appointmentId, cancellationToken);
-        _context.ChangeTracker.Clear();
-        var appointment = await _context.Appointments
-            .Include(item => item.AppointmentServices)
-            .FirstAsync(item => item.AppointmentId == appointmentId && !item.IsDeleted, cancellationToken);
-        EnsureBranchAccess(appointment);
+            await using var transaction = await _context.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable,
+                cancellationToken);
 
-        if (!IsOpenBooking(appointment.Status))
-        {
-            throw new SchedulingException("This appointment can no longer be scheduled.");
-        }
+            await LockAppointmentRowAsync(appointmentId, cancellationToken);
+            _context.ChangeTracker.Clear();
 
+            var appointment = await _context.Appointments
+                .Include(item => item.AppointmentServices)
+                .FirstAsync(
+                    item => item.AppointmentId == appointmentId && !item.IsDeleted,
+                    cancellationToken);
+
+            EnsureBranchAccess(appointment);
+
+            if (!IsOpenBooking(appointment.Status))
+            {
+                throw new SchedulingException(
+                    "This appointment can no longer be scheduled.");
+            }
+
+            // Staff cannot allocate while an active customer proposal is awaiting a response.
             await EnsureNoPendingScheduleProposalAsync(
-            appointmentId,
-            cancellationToken);
-
-        // Every active, non-cancelled, incomplete service
-        // that still requires scheduling must be included.
-        var requiredLineIds = appointment.AppointmentServices
-            .Where(line =>
-                !line.IsDeleted &&
-                !line.IsCancelled &&
-                line.LineStatus != ServiceLineStatus.Cancelled &&
-                line.LineStatus != ServiceLineStatus.Completed &&
-                !SchedulingStateCalculator.IsFullyScheduled(
-                    line.EmployeeId,
-                    line.StartTime,
-                    line.EndTime,
-                    line.IsCancelled))
-            .Select(line => line.AppointmentServiceId)
-            .ToHashSet();
-
-        // Reject duplicate service-line IDs.
-        var requestedLineIds = request.Lines
-            .Select(line => line.AppointmentServiceId)
-            .ToList();
-
-        if (requestedLineIds.Count != requestedLineIds.Distinct().Count())
-        {
-            throw new SchedulingException(
-                "A service line cannot appear more than once in an allocation.");
-        }
-
-        // Reject incomplete allocations.
-        var missingLineIds = requiredLineIds
-            .Except(requestedLineIds)
-            .ToList();
-
-        if (missingLineIds.Count > 0)
-        {
-            throw new SchedulingException(
-                "All unscheduled service lines must be included in the allocation.");
-        }
-
-        var targetDate = DateOnly.FromDateTime(request.Lines[0].StartTime);
-        if (request.Lines.Any(line => DateOnly.FromDateTime(line.StartTime) != targetDate ||
-                                      DateOnly.FromDateTime(line.EndTime) != targetDate))
-        {
-            throw new SchedulingException("All services in one allocation must be on the same date.");
-        }
-
-        if (targetDate != appointment.AppointmentDate)
-        {
-            if (appointment.Status != AppointmentStatus.Pending ||
-                appointment.AppointmentServices.Any(line => !line.IsDeleted && !line.IsCancelled && line.StartTime != null))
-            {
-                throw new SchedulingException("The appointment date can change only before a slot is saved.");
-            }
-
-            appointment.AppointmentDate = targetDate;
-        }
-
-        var placed = new List<(long EmployeeId, DateTime Start, DateTime End)>();
-        foreach (var item in request.Lines.OrderBy(line => line.StartTime))
-        {
-            var line = appointment.AppointmentServices.FirstOrDefault(candidate =>
-                candidate.AppointmentServiceId == item.AppointmentServiceId && !candidate.IsDeleted);
-            if (line == null) throw new SchedulingException("A service on this allocation could not be found.");
-            if (line.IsCancelled || line.LineStatus == ServiceLineStatus.Cancelled)
-            {
-                throw new SchedulingException("A cancelled service line cannot be scheduled.");
-            }
-
-            if (line.LineStatus == ServiceLineStatus.Completed)
-            {
-                throw new SchedulingException("A completed service cannot be reassigned.");
-            }
-            ApplyRowVersion(line, item.RowVersion);
-            if (item.EndTime <= item.StartTime)
-            {
-                throw new SchedulingException("End time must be after start time.");
-            }
-
-            if ((int)(item.EndTime - item.StartTime).TotalMinutes != line.DurationMinutes)
-            {
-                throw new SchedulingException("The scheduled length must match the service duration.");
-            }
-
-            if (Overlaps(item.StartTime, item.EndTime, placed) ||
-                appointment.AppointmentServices.Any(other =>
-                    other.AppointmentServiceId != line.AppointmentServiceId &&
-                    !other.IsCancelled &&
-                    other.StartTime != null &&
-                    other.EndTime != null &&
-                    other.StartTime < item.EndTime &&
-                    other.EndTime > item.StartTime))
-            {
-                throw new SchedulingConflictException("The services in this allocation overlap.");
-            }
-
-            var capable = await _context.EmployeeServices.AnyAsync(
-                capability =>
-                    capability.EmployeeId == item.EmployeeId &&
-                    capability.ServiceId == line.ServiceId &&
-                    capability.BranchId == appointment.BranchId &&
-                    capability.IsActive &&
-                    !capability.IsDeleted,
+                appointmentId,
                 cancellationToken);
-            if (!capable)
+
+            await ApplyAllocationWithinTransactionAsync(
+                appointment,
+                request,
+                cancellationToken);
+
+            await transaction.CommitAsync(cancellationToken);
+
+            return await MapLoadedAppointmentAsync(
+                appointment,
+                cancellationToken);
+        }
+
+        private async Task ApplyAllocationWithinTransactionAsync(
+            Appointment appointment,
+            ApplyAllocationRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (request.Lines.Count == 0)
             {
-                throw new SchedulingException("The employee is not able to perform this service.");
+                throw new SchedulingException("Choose an allocation before saving.");
             }
 
-            var free = await EmployeeAvailabilityLoader.GetFreeWindowsAsync(
-                _context,
-                appointment.TenantId,
-                appointment.BranchId,
-                item.EmployeeId,
-                targetDate,
-                line.AppointmentServiceId,
-                cancellationToken);
-            var sameStylist = placed
-                .Where(slot => slot.EmployeeId == item.EmployeeId)
-                .Select(slot => new TimeRange(slot.Start, slot.End))
+            // Every active, non-cancelled, incomplete service
+            // that still requires scheduling must be included.
+            var requiredLineIds = appointment.AppointmentServices
+                .Where(line =>
+                    !line.IsDeleted &&
+                    !line.IsCancelled &&
+                    line.LineStatus != ServiceLineStatus.Cancelled &&
+                    line.LineStatus != ServiceLineStatus.Completed &&
+                    !SchedulingStateCalculator.IsFullyScheduled(
+                        line.EmployeeId,
+                        line.StartTime,
+                        line.EndTime,
+                        line.IsCancelled))
+                .Select(line => line.AppointmentServiceId)
+                .ToHashSet();
+
+            var requestedLineIds = request.Lines
+                .Select(line => line.AppointmentServiceId)
                 .ToList();
-            free = AvailabilityMath.Subtract(free, sameStylist);
-            if (!AvailabilityMath.Fits(free, item.StartTime, item.EndTime))
+
+            if (requestedLineIds.Count != requestedLineIds.Distinct().Count())
             {
-                throw new SchedulingConflictException("The selected slot is no longer available.");
+                throw new SchedulingException(
+                    "A service line cannot appear more than once in an allocation.");
             }
 
-            var previousEmployeeId = line.EmployeeId;
-            var previousStatus = line.LineStatus;
-            line.EmployeeId = item.EmployeeId;
-            line.StartTime = item.StartTime;
-            line.EndTime = item.EndTime;
-            RecordAssignment(line, previousEmployeeId, previousStatus, null);
-            TouchRowVersion(line);
-            placed.Add((item.EmployeeId, item.StartTime, item.EndTime));
+            // Reject incomplete allocations.
+            var missingLineIds = requiredLineIds
+                .Except(requestedLineIds)
+                .ToList();
+
+            if (missingLineIds.Count > 0)
+            {
+                throw new SchedulingException(
+                    "All unscheduled service lines must be included in the allocation.");
+            }
+
+            var targetDate = DateOnly.FromDateTime(request.Lines[0].StartTime);
+
+            if (request.Lines.Any(line =>
+                    DateOnly.FromDateTime(line.StartTime) != targetDate ||
+                    DateOnly.FromDateTime(line.EndTime) != targetDate))
+            {
+                throw new SchedulingException(
+                    "All services in one allocation must be on the same date.");
+            }
+
+            if (targetDate != appointment.AppointmentDate)
+            {
+                if (appointment.Status != AppointmentStatus.Pending ||
+                    appointment.AppointmentServices.Any(line =>
+                        !line.IsDeleted &&
+                        !line.IsCancelled &&
+                        line.StartTime != null))
+                {
+                    throw new SchedulingException(
+                        "The appointment date can change only before a slot is saved.");
+                }
+
+                appointment.AppointmentDate = targetDate;
+            }
+
+            var placed = new List<(long EmployeeId, DateTime Start, DateTime End)>();
+
+            foreach (var item in request.Lines.OrderBy(line => line.StartTime))
+            {
+                var line = appointment.AppointmentServices.FirstOrDefault(candidate =>
+                    candidate.AppointmentServiceId == item.AppointmentServiceId &&
+                    !candidate.IsDeleted);
+
+                if (line == null)
+                {
+                    throw new SchedulingException(
+                        "A service on this allocation could not be found.");
+                }
+
+                if (line.IsCancelled || line.LineStatus == ServiceLineStatus.Cancelled)
+                {
+                    throw new SchedulingException(
+                        "A cancelled service line cannot be scheduled.");
+                }
+
+                if (line.LineStatus == ServiceLineStatus.Completed)
+                {
+                    throw new SchedulingException(
+                        "A completed service cannot be reassigned.");
+                }
+
+                ApplyRowVersion(line, item.RowVersion);
+
+                if (item.EndTime <= item.StartTime)
+                {
+                    throw new SchedulingException(
+                        "End time must be after start time.");
+                }
+
+                if ((int)(item.EndTime - item.StartTime).TotalMinutes != line.DurationMinutes)
+                {
+                    throw new SchedulingException(
+                        "The scheduled length must match the service duration.");
+                }
+
+                if (Overlaps(item.StartTime, item.EndTime, placed) ||
+                    appointment.AppointmentServices.Any(other =>
+                        other.AppointmentServiceId != line.AppointmentServiceId &&
+                        !other.IsCancelled &&
+                        other.StartTime != null &&
+                        other.EndTime != null &&
+                        other.StartTime < item.EndTime &&
+                        other.EndTime > item.StartTime))
+                {
+                    throw new SchedulingConflictException(
+                        "The services in this allocation overlap.");
+                }
+
+                var capable = await _context.EmployeeServices.AnyAsync(
+                    capability =>
+                        capability.EmployeeId == item.EmployeeId &&
+                        capability.ServiceId == line.ServiceId &&
+                        capability.BranchId == appointment.BranchId &&
+                        capability.IsActive &&
+                        !capability.IsDeleted,
+                    cancellationToken);
+
+                if (!capable)
+                {
+                    throw new SchedulingException(
+                        "The employee is not able to perform this service.");
+                }
+
+                var free = await EmployeeAvailabilityLoader.GetFreeWindowsAsync(
+                    _context,
+                    appointment.TenantId,
+                    appointment.BranchId,
+                    item.EmployeeId,
+                    targetDate,
+                    line.AppointmentServiceId,
+                    cancellationToken);
+
+                var sameStylist = placed
+                    .Where(slot => slot.EmployeeId == item.EmployeeId)
+                    .Select(slot => new TimeRange(slot.Start, slot.End))
+                    .ToList();
+
+                free = AvailabilityMath.Subtract(free, sameStylist);
+
+                if (!AvailabilityMath.Fits(free, item.StartTime, item.EndTime))
+                {
+                    throw new SchedulingConflictException(
+                        "The selected slot is no longer available.");
+                }
+
+                var previousEmployeeId = line.EmployeeId;
+                var previousStatus = line.LineStatus;
+
+                line.EmployeeId = item.EmployeeId;
+                line.StartTime = item.StartTime;
+                line.EndTime = item.EndTime;
+
+                RecordAssignment(
+                    line,
+                    previousEmployeeId,
+                    previousStatus,
+                    null);
+
+                TouchRowVersion(line);
+
+                placed.Add((item.EmployeeId, item.StartTime, item.EndTime));
+            }
+
+            try
+            {
+                await _context.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                throw new SchedulingConflictException(
+                    "The selected slot is no longer available.");
+            }
         }
 
-        try
-        {
-            await _context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            throw new SchedulingConflictException("The selected slot is no longer available.");
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        return await MapLoadedAppointmentAsync(appointment, cancellationToken);
-    }
     /////////////////////////////////////////////////
 
     private void EnsureBranchAccess(Appointment appointment)

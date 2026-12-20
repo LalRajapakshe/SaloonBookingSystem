@@ -176,7 +176,7 @@ public class CustomerCataloguePlatformTests
         Assert.DoesNotContain("salary", stylistRaw, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("mobileNo", stylistRaw, StringComparison.OrdinalIgnoreCase);
 
-        var monday = new DateOnly(2026, 11, 9);
+        var monday = new DateOnly(2026, 12, 21);
         var availability = await client.GetFromJsonAsync<AvailabilityBody>(
             $"/api/CustomerCatalogue/availability?branchId={_factory.BranchA1Id}&serviceId={_factory.ServiceA1Id}&employeeId={_factory.EmployeeA1Id}&date={monday:yyyy-MM-dd}");
         Assert.Contains(availability!.Slots, slot => slot.Available);
@@ -191,7 +191,16 @@ public class CustomerCataloguePlatformTests
             appointmentDate = monday,
             preferredStartTime = booked.StartTime
         });
-        Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        using (var rejectedDocument = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync()))
+        {
+            var appointmentId = rejectedDocument.RootElement.GetProperty("appointmentId").GetInt64();
+            var ownBookings = await client.GetFromJsonAsync<List<JsonElement>>("/api/CustomerAppointments");
+            var booking = Assert.Single(ownBookings!, item =>
+                item.GetProperty("appointmentId").GetInt64() == appointmentId);
+            var proposal = booking.GetProperty("scheduleProposal");
+            Assert.Equal(5, proposal.GetProperty("options").GetArrayLength());
+        }
 
         var open = availability.Slots.First(slot => slot.Available);
         var accepted = await client.PostAsJsonAsync("/api/CustomerAppointments", new
@@ -205,8 +214,8 @@ public class CustomerCataloguePlatformTests
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
         var saved = await accepted.Content.ReadFromJsonAsync<AppointmentItem>();
         Assert.Equal("Pending", saved!.Status);
-        Assert.Null(saved.Services[0].EmployeeId);
-        Assert.Null(saved.Services[0].StartTime);
+        Assert.Equal(_factory.EmployeeA1Id, saved.Services[0].EmployeeId);
+        Assert.Equal(open.StartTime, saved.Services[0].StartTime);
     }
 
     private async Task PublishCatalogueAsync()
@@ -254,7 +263,7 @@ public class CustomerCataloguePlatformTests
             });
         }
 
-        var date = new DateOnly(2026, 11, 9);
+        var date = new DateOnly(2026, 12, 21);
         if (!await db.AppointmentServices.IgnoreQueryFilters().AnyAsync(item =>
                 item.EmployeeId == employee.EmployeeId && item.StartTime == date.ToDateTime(new TimeOnly(9, 0))))
         {

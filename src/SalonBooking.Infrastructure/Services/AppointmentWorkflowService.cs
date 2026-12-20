@@ -408,14 +408,12 @@ public async Task<AppointmentResponse> CreateOwnAppointmentAsync(
     for (var index = 0; index < preparedLines.Count; index++)
     {
         var line = preparedLines[index];
-
         line.Appointment = appointment;
 
         if (exactMatch)
         {
             var previousEmployeeId = line.EmployeeId;
             var previousStatus = line.LineStatus;
-
             line.EmployeeId = selectedEmployees[index];
             line.StartTime = line.PreferredStartTime;
             line.EndTime = line.PreferredEndTime;
@@ -713,6 +711,21 @@ if (!exactMatch)
         var historyIds = historyRows.Concat(awaitingIds).Distinct().ToList();
         if (historyIds.Count == 0) return [];
 
+        // A booking with an active customer schedule proposal is waiting for
+        // the customer's decision, not for staff allocation.
+        var nowUtc = DateTime.UtcNow;
+        var pendingCustomerProposalIds = (await _context.AppointmentScheduleProposals
+            .AsNoTracking()
+            .Where(proposal =>
+                proposal.TenantId == tenantId &&
+                proposal.Status == "Pending" &&
+                proposal.ExpiresAt > nowUtc &&
+                !proposal.IsDeleted &&
+                (branchId == null || proposal.BranchId == branchId.Value))
+            .Select(proposal => proposal.AppointmentId)
+            .ToListAsync(cancellationToken))
+            .ToHashSet();
+
         var appointments = await _context.Appointments
             .AsNoTracking()
             .Where(appointment => historyIds.Contains(appointment.AppointmentId))
@@ -746,6 +759,11 @@ if (!exactMatch)
                     "CancellationRequest",
                     stylistNames,
                     cancellationRequestedAt: true));
+                continue;
+            }
+
+            if (pendingCustomerProposalIds.Contains(appointment.AppointmentId))
+            {
                 continue;
             }
 

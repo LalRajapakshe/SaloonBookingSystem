@@ -336,7 +336,7 @@ public static class AllocationRanker
     public static IReadOnlyList<AllocationOptionResponse> Rank(IReadOnlyList<AllocationChoice> choices, int take = 5)
     {
         var sameDay = choices.Where(choice => choice.DayDifference == 0).ToList();
-        var pool = sameDay.Count > 0 ? sameDay : choices;
+        var pool = sameDay.Count >= take ? sameDay : choices;
         return pool
             .OrderBy(choice => choice.DayDifference)
             .ThenByDescending(choice => choice.UsesPreferredStylist)

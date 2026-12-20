@@ -103,11 +103,6 @@ public sealed class CustomerOnboardingCoordinator
             return noConsent;
         }
 
-        if (onboardingConsent?.WhatsAppOptIn != true)
-        {
-            throw new IdentityException(
-                "Record the customer's WhatsApp onboarding consent before resending the message.");
-        }
 /// //////add new
         PreparedOnboarding prepared;
         if (_context.Database.CurrentTransaction != null)

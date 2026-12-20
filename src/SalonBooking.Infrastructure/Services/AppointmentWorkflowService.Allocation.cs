@@ -53,7 +53,7 @@ public sealed partial class AppointmentWorkflowService
             var dayChoices = await ChoicesForDateAsync(
                 appointment, openLines, eligible, stylistNames, date, requestedTime, cancellationToken);
             choices.AddRange(dayChoices);
-            if (date == appointment.AppointmentDate && dayChoices.Count > 0)
+            if (choices.Count >= 5)
             {
                 break;
             }
@@ -226,10 +226,11 @@ public sealed partial class AppointmentWorkflowService
                         "The scheduled length must match the service duration.");
                 }
 
-                if (Overlaps(item.StartTime, item.EndTime, placed) ||
+                if (Overlaps(item.EmployeeId, item.StartTime, item.EndTime, placed) ||
                     appointment.AppointmentServices.Any(other =>
                         other.AppointmentServiceId != line.AppointmentServiceId &&
                         !other.IsCancelled &&
+                        other.EmployeeId == item.EmployeeId &&
                         other.StartTime != null &&
                         other.EndTime != null &&
                         other.StartTime < item.EndTime &&
@@ -321,10 +322,14 @@ public sealed partial class AppointmentWorkflowService
     }
 
     private static bool Overlaps(
+        long employeeId,
         DateTime start,
         DateTime end,
         IEnumerable<(long EmployeeId, DateTime Start, DateTime End)> placed) =>
-        placed.Any(slot => slot.Start < end && slot.End > start);
+        placed.Any(slot =>
+            slot.EmployeeId == employeeId &&
+            slot.Start < end &&
+            slot.End > start);
 
     private async Task<Appointment> LoadAllocationAppointmentAsync(long appointmentId, CancellationToken cancellationToken)
     {
@@ -451,9 +456,8 @@ public sealed partial class AppointmentWorkflowService
                 }
             }
 
-            if (chosen == null)
+            if (chosen == null && line.PreferredEmployeeId == null)
             {
-                if (line.PreferredEmployeeId is > 0) preferredHonoured = false;
                 chosen = eligible[line.ServiceId]
                     .Where(employeeId =>
                         remaining.TryGetValue(employeeId, out var free) &&
@@ -517,7 +521,8 @@ public sealed partial class AppointmentWorkflowService
                   employee.TenantId == tenantId &&
                   employee.BranchId == branchId &&
                   employee.IsActive &&
-                  !employee.IsDeleted
+                  !employee.IsDeleted &&
+                  employee.IsCustomerVisible
             select employee.EmployeeId
         ).Distinct().ToListAsync(cancellationToken);
     }

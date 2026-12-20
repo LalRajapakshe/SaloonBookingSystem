@@ -240,7 +240,7 @@ public class SchedulingLogicTests
     }
 
     [Fact]
-    public async Task Customer_booking_stays_pending_until_the_salon_assigns_a_slot()
+    public async Task Customer_booking_auto_allocates_an_available_any_stylist_slot_and_stays_pending()
     {
         await using var scenario = await SchedulingScenario.CreateAsync();
         var branch = await scenario.Db.Branches.SingleAsync(item => item.BranchId == scenario.BranchId);
@@ -270,11 +270,12 @@ public class SchedulingLogicTests
         });
 
         Assert.Equal(nameof(AppointmentStatus.Pending), created.Status);
-        Assert.Equal(SchedulingStateCalculator.Unscheduled, created.SchedulingState);
+        Assert.Equal(SchedulingStateCalculator.Scheduled, created.SchedulingState);
         var line = Assert.Single(created.Services);
-        Assert.Null(line.StartTime);
-        Assert.Null(line.EmployeeId);
+        Assert.Equal(preferred, line.StartTime);
+        Assert.Equal(scenario.EmployeeId, line.EmployeeId);
         Assert.Equal(preferred, line.PreferredStartTime);
+        Assert.Null(created.ScheduleProposal);
 
         var listed = await scenario.Appointments.GetAppointmentsAsync(new AppointmentQueryRequest
         {
@@ -321,8 +322,8 @@ public class SchedulingLogicTests
         Assert.Equal("Branch", row.BranchName);
         Assert.Equal("Cut", row.ServiceName);
         Assert.Equal(At(9), row.PreferredStartTime);
-        Assert.Null(row.ScheduledStartTime);
-        Assert.Null(row.StylistName);
+        Assert.Equal(At(9), row.ScheduledStartTime);
+        Assert.Equal("Grace", row.StylistName);
         Assert.Equal(CustomerCancellationRequest.None, row.CancellationRequest);
 
         var stranger = CustomerWorkflow(scenario, other.CustomerId);
@@ -339,17 +340,6 @@ public class SchedulingLogicTests
             otherTenantDb,
             new SchedulingUser(scenario.OtherTenantId, null, UserCategory.Customer, scenario.CustomerId));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => otherTenant.ListOwnAppointmentsAsync());
-
-        var tooEarly = await Assert.ThrowsAsync<SchedulingException>(() =>
-            scenario.Appointments.ChangeStatusAsync(
-                created.AppointmentId,
-                new ChangeAppointmentStatusRequest { Status = "Confirmed", Reason = "Slot assigned" }));
-        Assert.Contains("Allocate every service", tooEarly.Message, StringComparison.OrdinalIgnoreCase);
-
-        var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        await scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(advice.Options[0]));
-        var stillPending = await scenario.Appointments.GetAppointmentAsync(created.AppointmentId);
-        Assert.Equal(nameof(AppointmentStatus.Pending), stillPending.Status);
 
         var confirmed = await scenario.Appointments.ChangeStatusAsync(
             created.AppointmentId,
@@ -476,7 +466,7 @@ public class SchedulingLogicTests
             .OrderBy(item => item.AppointmentServiceStatusHistoryId)
             .ToListAsync();
         var cancelRow = Assert.Single(openHistory, item => item.Action == "Cancel");
-        Assert.Equal(ServiceLineStatus.Pending, cancelRow.OldStatus);
+        Assert.Equal(ServiceLineStatus.Assigned, cancelRow.OldStatus);
         Assert.Equal(ServiceLineStatus.Cancelled, cancelRow.NewStatus);
         Assert.Equal(CustomerCancellationRequest.ApprovedReason, cancelRow.Reason);
 
@@ -545,8 +535,6 @@ public class SchedulingLogicTests
             PreferredStartTime = On(day, 15),
             PreferredEmployeeId = scenario.EmployeeId
         });
-        var doneAdvice = await scenario.Appointments.RecommendAllocationAsync(done.AppointmentId);
-        await scenario.Appointments.ApplyAllocationAsync(done.AppointmentId, ToApply(doneAdvice.Options[0]));
         var doneConfirmed = await scenario.Appointments.ChangeStatusAsync(
             done.AppointmentId,
             new ChangeAppointmentStatusRequest { Status = "Confirmed" });
@@ -762,7 +750,7 @@ public class SchedulingLogicTests
 
         await scenario.Appointments.DeclineCancellationRequestAsync(requested.AppointmentId);
         var afterDecline = await scenario.Appointments.ListStaffNotificationsAsync();
-        Assert.Equal(CustomerBookingRequest.NotificationType, Assert.Single(afterDecline).NotificationType);
+        Assert.Equal(CustomerBookingRequest.AwaitingConfirmation, Assert.Single(afterDecline).NotificationType);
 
         await owner.Service.RequestOwnCancellationAsync(requested.AppointmentId);
         await scenario.Appointments.ApproveCancellationRequestAsync(requested.AppointmentId);
@@ -770,7 +758,7 @@ public class SchedulingLogicTests
     }
 
     [Fact]
-    public async Task Unallocated_customer_booking_stays_until_it_is_scheduled()
+    public async Task Specific_stylist_booking_auto_allocates_only_that_stylist()
     {
         await using var scenario = await SchedulingScenario.CreateAsync();
         await PrepareCustomerBookingAsync(scenario);
@@ -784,45 +772,51 @@ public class SchedulingLogicTests
             PreferredEmployeeId = scenario.EmployeeId
         });
 
-        var before = await scenario.Appointments.ListStaffNotificationsAsync();
-        var notice = Assert.Single(before);
-        Assert.Equal(CustomerBookingRequest.NotificationType, notice.NotificationType);
-        Assert.Equal(CustomerBookingRequest.Unallocated, notice.AllocationState);
-        Assert.Equal("Grace", notice.PreferredStylistName);
-        Assert.Equal(On(day, 10), notice.AppointmentTime);
-
-        var again = await scenario.Appointments.ListStaffNotificationsAsync();
-        Assert.Equal(created.AppointmentId, Assert.Single(again).AppointmentId);
-        var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        Assert.Equal(created.AppointmentId, Assert.Single(await scenario.Appointments.ListStaffNotificationsAsync()).AppointmentId);
-
-        var best = advice.Options[0];
-        Assert.True(best.ExactMatch);
-        Assert.True(best.UsesPreferredStylist);
-        Assert.Equal(On(day, 10), best.Lines[0].StartTime);
-        Assert.Equal(30, best.Lines[0].DurationMinutes);
-
-        await scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(best));
-        var afterAllocation = Assert.Single(await scenario.Appointments.ListStaffNotificationsAsync());
-        Assert.Equal(CustomerBookingRequest.AwaitingConfirmation, afterAllocation.NotificationType);
         var saved = await scenario.Appointments.GetAppointmentAsync(created.AppointmentId);
         Assert.Equal(nameof(AppointmentStatus.Pending), saved.Status);
-        Assert.Equal(On(day, 10), Assert.Single(saved.Services).StartTime);
+        var line = Assert.Single(saved.Services);
+        Assert.Equal(On(day, 10), line.StartTime);
+        Assert.Equal(scenario.EmployeeId, line.EmployeeId);
+        Assert.Null(created.ScheduleProposal);
+        var notice = Assert.Single(await scenario.Appointments.ListStaffNotificationsAsync());
+        Assert.Equal(CustomerBookingRequest.AwaitingConfirmation, notice.NotificationType);
+    }
+
+
+
+    [Fact]
+    public async Task Customer_schedule_proposals_exclude_stylists_hidden_from_customer_catalogue()
+    {
+        await using var scenario = await SchedulingScenario.CreateAsync();
+        var hiddenStylist = await scenario.Db.Employees
+            .SingleAsync(item => item.EmployeeId == scenario.EmployeeId);
+        hiddenStylist.IsCustomerVisible = false;
+        await scenario.Db.SaveChangesAsync();
+
+        await scenario.Capabilities.AssignAsync(scenario.NewCapability());
+        await scenario.Schedules.CreateAsync(
+            scenario.Working(new TimeOnly(9, 0), new TimeOnly(18, 0)));
+
+        var appointment = await scenario.Appointments.CreateAppointmentAsync(scenario.NewAppointment());
+        await scenario.Appointments.AddServiceAsync(
+            appointment.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
+
+        var advice = await scenario.Appointments.RecommendAllocationAsync(appointment.AppointmentId);
+
+        Assert.DoesNotContain(
+            advice.Options,
+            option => option.Lines.Any(line => line.EmployeeId == hiddenStylist.EmployeeId));
+        Assert.Empty(advice.Options);
     }
 
     [Fact]
-    public async Task Recommendations_skip_a_taken_slot_and_reject_a_stale_save()
+    public async Task Any_stylist_unavailable_request_persists_five_customer_schedule_options()
     {
         await using var scenario = await SchedulingScenario.CreateAsync();
         await PrepareCustomerBookingAsync(scenario);
         var day = UpcomingDate();
         var owner = CustomerWorkflow(scenario, scenario.CustomerId);
-        var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
-        {
-            ServiceId = scenario.ServiceId,
-            AppointmentDate = day,
-            PreferredStartTime = On(day, 10)
-        });
         var blocker = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
         {
             BranchId = scenario.BranchId,
@@ -836,8 +830,14 @@ public class SchedulingLogicTests
             blocker.AppointmentId,
             blockerLine.AppointmentServiceId,
             scenario.Schedule(blockerLine.RowVersion, On(day, 10), On(day, 10).AddMinutes(30)));
+        var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        {
+            ServiceId = scenario.ServiceId,
+            AppointmentDate = day,
+            PreferredStartTime = On(day, 10)
+        });
         var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        Assert.NotEmpty(advice.Options);
+        Assert.Equal(5, advice.Options.Count);
         Assert.All(advice.Options, option => Assert.False(option.ExactMatch));
         Assert.Equal(0, advice.Options[0].DayDifference);
         Assert.True(advice.Options[0].MinuteDifference > 0);
@@ -857,11 +857,173 @@ public class SchedulingLogicTests
         await scenario.Db.SaveChangesAsync();
         Assert.DoesNotContain(advice.Options, option => option.Lines.Any(line => line.EmployeeId == outsider.EmployeeId));
 
-        var best = advice.Options[0];
-        await scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(best));
-        var stale = await Assert.ThrowsAsync<SchedulingConflictException>(() =>
-            scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(best)));
-        Assert.Contains("no longer available", stale.Message, StringComparison.OrdinalIgnoreCase);
+        var customerRow = Assert.Single(
+            await owner.Service.ListOwnAppointmentsAsync(),
+            row => row.AppointmentId == created.AppointmentId);
+        Assert.NotNull(customerRow.ScheduleProposal);
+        Assert.Equal(5, customerRow.ScheduleProposal!.Options.Count);
+        Assert.All(customerRow.ScheduleProposal.Options, option => Assert.Single(option.Lines));
+
+        // While the customer has pending alternatives, this is not a staff
+        // allocation request. Staff should be notified only after acceptance.
+        var staffQueue = await scenario.Appointments.ListStaffNotificationsAsync();
+        Assert.DoesNotContain(staffQueue, item => item.AppointmentId == created.AppointmentId);
+
+        var selected = customerRow.ScheduleProposal.Options[0];
+        var accepted = await owner.Service.AcceptOwnScheduleProposalAsync(
+            created.AppointmentId,
+            customerRow.ScheduleProposal.ProposalId,
+            selected.OptionId);
+        Assert.Equal(nameof(AppointmentStatus.Pending), accepted.Status);
+        Assert.Equal(selected.Lines[0].ProposedStartTime, accepted.ScheduledStartTime);
+
+        var staffQueueAfterAcceptance = await scenario.Appointments.ListStaffNotificationsAsync();
+        var acceptedNotice = Assert.Single(
+            staffQueueAfterAcceptance,
+            item => item.AppointmentId == created.AppointmentId);
+        Assert.Equal(CustomerBookingRequest.AwaitingConfirmation, acceptedNotice.NotificationType);
+
+        var persistedProposal = await scenario.Db.AppointmentScheduleProposals
+            .SingleAsync(item => item.AppointmentId == created.AppointmentId);
+        Assert.Equal("Accepted", persistedProposal.Status);
+    }
+
+    [Fact]
+    public async Task Recommendations_fill_five_options_from_nearby_days_when_requested_day_has_too_few()
+    {
+        await using var scenario = await SchedulingScenario.CreateAsync();
+        await PrepareCustomerBookingAsync(scenario);
+        var day = UpcomingDate();
+        var workingSegment = await scenario.Db.StaffSchedules.SingleAsync(item =>
+            item.EmployeeId == scenario.EmployeeId &&
+            item.DayOfWeek == (byte)day.DayOfWeek &&
+            item.SegmentType == ScheduleSegmentType.Working);
+        workingSegment.EndTime = new TimeOnly(9, 30);
+        await scenario.Db.SaveChangesAsync();
+
+        var owner = CustomerWorkflow(scenario, scenario.CustomerId);
+        var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        {
+            ServiceId = scenario.ServiceId,
+            AppointmentDate = day,
+            PreferredStartTime = On(day, 10)
+        });
+
+        var row = Assert.Single(
+            await owner.Service.ListOwnAppointmentsAsync(),
+            item => item.AppointmentId == created.AppointmentId);
+        var options = row.ScheduleProposal!.Options;
+        Assert.Equal(5, options.Count);
+        Assert.Equal(day, DateOnly.FromDateTime(options[0].Lines[0].ProposedStartTime));
+        Assert.Contains(options, option =>
+            DateOnly.FromDateTime(option.Lines[0].ProposedStartTime) > day);
+    }
+
+    [Fact]
+    public async Task Unavailable_specific_stylist_proposal_keeps_the_requested_stylist()
+    {
+        await using var scenario = await SchedulingScenario.CreateAsync();
+        await PrepareCustomerBookingAsync(scenario);
+        var day = UpcomingDate();
+        var blocker = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
+        {
+            BranchId = scenario.BranchId,
+            CustomerId = scenario.CustomerId,
+            AppointmentDate = day
+        });
+        var blockerLine = await scenario.Appointments.AddServiceAsync(
+            blocker.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
+        await scenario.Appointments.ScheduleServiceAsync(
+            blocker.AppointmentId,
+            blockerLine.AppointmentServiceId,
+            scenario.Schedule(blockerLine.RowVersion, On(day, 12), On(day, 12, 30)));
+
+        var owner = CustomerWorkflow(scenario, scenario.CustomerId);
+        var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        {
+            ServiceId = scenario.ServiceId,
+            PreferredEmployeeId = scenario.EmployeeId,
+            AppointmentDate = day,
+            PreferredStartTime = On(day, 12)
+        });
+
+        Assert.Equal(SchedulingStateCalculator.Unscheduled, created.SchedulingState);
+        var customerRow = Assert.Single(
+            await owner.Service.ListOwnAppointmentsAsync(),
+            row => row.AppointmentId == created.AppointmentId);
+        Assert.Equal(5, customerRow.ScheduleProposal!.Options.Count);
+        Assert.All(customerRow.ScheduleProposal.Options, option =>
+        {
+            var line = Assert.Single(option.Lines);
+            Assert.Equal(scenario.EmployeeId, line.ProposedEmployeeId);
+            Assert.NotEqual(On(day, 12), line.ProposedStartTime);
+        });
+        Assert.NotNull(customerRow.ScheduleProposal);
+    }
+
+    [Fact]
+    public async Task Accepting_a_stale_schedule_proposal_does_not_partially_allocate()
+    {
+        await using var scenario = await SchedulingScenario.CreateAsync();
+        await PrepareCustomerBookingAsync(scenario);
+        var day = UpcomingDate();
+        var owner = CustomerWorkflow(scenario, scenario.CustomerId);
+        var initialBlocker = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
+        {
+            BranchId = scenario.BranchId,
+            CustomerId = scenario.CustomerId,
+            AppointmentDate = day
+        });
+        var initialBlockerLine = await scenario.Appointments.AddServiceAsync(
+            initialBlocker.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
+        await scenario.Appointments.ScheduleServiceAsync(
+            initialBlocker.AppointmentId,
+            initialBlockerLine.AppointmentServiceId,
+            scenario.Schedule(initialBlockerLine.RowVersion, On(day, 10), On(day, 10, 30)));
+        var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        {
+            ServiceId = scenario.ServiceId,
+            AppointmentDate = day,
+            PreferredStartTime = On(day, 10)
+        });
+        var proposal = Assert.Single(
+            await owner.Service.ListOwnAppointmentsAsync(),
+            row => row.AppointmentId == created.AppointmentId).ScheduleProposal!;
+        var selected = proposal.Options[0];
+        var proposedLine = Assert.Single(selected.Lines);
+
+        var blocker = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
+        {
+            BranchId = scenario.BranchId,
+            CustomerId = scenario.CustomerId,
+            AppointmentDate = day
+        });
+        var blockerLine = await scenario.Appointments.AddServiceAsync(
+            blocker.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
+        await scenario.Appointments.ScheduleServiceAsync(
+            blocker.AppointmentId,
+            blockerLine.AppointmentServiceId,
+            scenario.Schedule(
+                blockerLine.RowVersion,
+                proposedLine.ProposedStartTime,
+                proposedLine.ProposedEndTime));
+
+        await Assert.ThrowsAsync<SchedulingConflictException>(() =>
+            owner.Service.AcceptOwnScheduleProposalAsync(
+                created.AppointmentId,
+                proposal.ProposalId,
+                selected.OptionId));
+
+        scenario.Db.ChangeTracker.Clear();
+        var unchanged = await scenario.Appointments.GetAppointmentAsync(created.AppointmentId);
+        Assert.All(unchanged.Services, line => Assert.Null(line.StartTime));
+        Assert.Equal("Pending", await scenario.Db.AppointmentScheduleProposals
+            .Where(item => item.AppointmentId == created.AppointmentId)
+            .Select(item => item.Status)
+            .SingleAsync());
     }
 
     [Fact]
@@ -893,23 +1055,22 @@ public class SchedulingLogicTests
         var day = UpcomingDate();
         var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
         {
-            ServiceId = scenario.ServiceId,
             AppointmentDate = day,
-            PreferredStartTime = On(day, 11)
-        });
-        await scenario.Appointments.AddServiceAsync(created.AppointmentId, new AddAppointmentServiceRequest
-        {
-            ServiceId = colour.ServiceId
+            PreferredStartTime = On(day, 11),
+            Services =
+            [
+                new CreateOwnAppointmentServiceRequest { ServiceId = scenario.ServiceId },
+                new CreateOwnAppointmentServiceRequest { ServiceId = colour.ServiceId }
+            ]
         });
 
-        var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        var best = advice.Options[0];
-        Assert.True(best.ExactMatch);
-        Assert.Equal(2, best.Lines.Count);
-        Assert.Equal(30, best.Lines[0].DurationMinutes);
-        Assert.Equal(45, best.Lines[1].DurationMinutes);
-        Assert.Equal(best.Lines[0].EndTime, best.Lines[1].StartTime);
-        Assert.Equal(new[] { "Cut", "Colour" }, advice.ServiceNames);
+        Assert.Equal(nameof(AppointmentStatus.Pending), created.Status);
+        Assert.Equal(SchedulingStateCalculator.Scheduled, created.SchedulingState);
+        Assert.Equal(2, created.Services.Count);
+        Assert.Equal(30, created.Services[0].DurationMinutes);
+        Assert.Equal(45, created.Services[1].DurationMinutes);
+        Assert.Equal(created.Services[0].EndTime, created.Services[1].StartTime);
+        Assert.Equal(new[] { "Cut", "Colour" }, created.Services.Select(line => line.ServiceName));
     }
 
     [Fact]
@@ -930,8 +1091,6 @@ public class SchedulingLogicTests
             await scenario.Appointments.ListStaffNotificationsAsync(),
             item => item.AppointmentId == created.AppointmentId);
 
-        var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        await scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(advice.Options[0]));
         Assert.DoesNotContain(
             await scenario.Appointments.ListStaffNotificationsAsync(),
             item => item.AppointmentId == created.AppointmentId &&
@@ -943,31 +1102,50 @@ public class SchedulingLogicTests
     {
         await using var scenario = await SchedulingScenario.CreateAsync();
         await PrepareCustomerBookingAsync(scenario);
+        var colour = new Service
+        {
+            TenantId = scenario.TenantId,
+            BranchId = scenario.BranchId,
+            ServiceCategoryId = await scenario.Db.Services
+                .Where(item => item.ServiceId == scenario.ServiceId)
+                .Select(item => item.ServiceCategoryId)
+                .SingleAsync(),
+            ServiceCode = "SVC-COLOR",
+            ServiceName = "Colour",
+            DurationMinutes = 45,
+            Price = 40,
+            IsCustomerVisible = true
+        };
+        scenario.Db.Services.Add(colour);
+        await scenario.Db.SaveChangesAsync();
+        await scenario.Capabilities.AssignAsync(new AssignEmployeeCapabilityRequest
+        {
+            BranchId = scenario.BranchId,
+            EmployeeId = scenario.EmployeeId,
+            ServiceId = colour.ServiceId,
+            PreferenceOrder = 1
+        });
         var owner = CustomerWorkflow(scenario, scenario.CustomerId);
         var day = UpcomingDate();
         var created = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
         {
-            ServiceId = scenario.ServiceId,
+            Services =
+            [
+                new CreateOwnAppointmentServiceRequest { ServiceId = scenario.ServiceId },
+                new CreateOwnAppointmentServiceRequest
+                {
+                    ServiceId = colour.ServiceId,
+                    PreferredEmployeeId = scenario.EmployeeId
+                }
+            ],
             AppointmentDate = day,
-            PreferredStartTime = On(day, 11),
-            PreferredEmployeeId = scenario.EmployeeId
+            PreferredStartTime = On(day, 11)
         });
-        await scenario.Appointments.AddServiceAsync(
-            created.AppointmentId,
-            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
 
-        var partial = await Assert.ThrowsAsync<SchedulingException>(() =>
-            scenario.Appointments.ChangeStatusAsync(
-                created.AppointmentId,
-                new ChangeAppointmentStatusRequest { Status = "Confirmed" }));
-        Assert.Contains("Allocate every service", partial.Message, StringComparison.OrdinalIgnoreCase);
-
-        var advice = await scenario.Appointments.RecommendAllocationAsync(created.AppointmentId);
-        var best = advice.Options[0];
-        Assert.Equal(2, best.Lines.Count);
-        await scenario.Appointments.ApplyAllocationAsync(created.AppointmentId, ToApply(best));
         var allocated = await scenario.Appointments.GetAppointmentAsync(created.AppointmentId);
         Assert.Equal(nameof(AppointmentStatus.Pending), allocated.Status);
+        Assert.Equal(2, allocated.Services.Count);
+        Assert.All(allocated.Services, line => Assert.NotNull(line.StartTime));
 
         var waiting = await scenario.Appointments.ListStaffNotificationsAsync();
         var notice = Assert.Single(waiting, item => item.AppointmentId == created.AppointmentId);
@@ -994,7 +1172,7 @@ public class SchedulingLogicTests
         Assert.Equal(created.AppointmentId, own.AppointmentId);
         Assert.All(own.Services, line => Assert.Equal(scenario.EmployeeId, line.EmployeeId));
         Assert.Equal("Ada Lovelace", own.CustomerName);
-        Assert.All(own.Services, line => Assert.Equal("Cut", line.ServiceName));
+        Assert.Equal(new[] { "Cut", "Colour" }, own.Services.Select(line => line.ServiceName));
         Assert.All(own.Services, line => Assert.Equal(0, line.UnitPrice));
         Assert.Empty(own.StatusHistory);
 
@@ -1323,22 +1501,28 @@ public class SchedulingLogicTests
     {
         await using var scenario = await SchedulingScenario.CreateAsync();
         await PrepareCustomerBookingAsync(scenario);
-        var owner = CustomerWorkflow(scenario, scenario.CustomerId);
         var day = UpcomingDate();
-        var first = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        var first = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
         {
-            ServiceId = scenario.ServiceId,
+            BranchId = scenario.BranchId,
+            CustomerId = scenario.CustomerId,
             AppointmentDate = day,
-            PreferredStartTime = On(day, 15)
         });
-        var second = await owner.Service.CreateOwnAppointmentAsync(new CreateOwnAppointmentRequest
+        await scenario.Appointments.AddServiceAsync(
+            first.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
+        var second = await scenario.Appointments.CreateAppointmentAsync(new CreateAppointmentRequest
         {
-            ServiceId = scenario.ServiceId,
+            BranchId = scenario.BranchId,
+            CustomerId = scenario.CustomerId,
             AppointmentDate = day,
-            PreferredStartTime = On(day, 15)
         });
+        await scenario.Appointments.AddServiceAsync(
+            second.AppointmentId,
+            new AddAppointmentServiceRequest { ServiceId = scenario.ServiceId });
         var advice = await scenario.Appointments.RecommendAllocationAsync(first.AppointmentId);
         var other = await scenario.Appointments.RecommendAllocationAsync(second.AppointmentId);
+        Assert.Equal(advice.Options[0].Lines[0].StartTime, other.Options[0].Lines[0].StartTime);
         var staff = new SchedulingUser(scenario.TenantId, scenario.BranchId);
         await using var firstDb = scenario.CreateSeparateConnection(staff);
         await using var secondDb = scenario.CreateSeparateConnection(staff);
